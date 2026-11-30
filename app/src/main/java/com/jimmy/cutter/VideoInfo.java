@@ -18,6 +18,8 @@ public class VideoInfo {
     public int rotation;
     public String containerMime = "";
     public String description = "";
+    /** 原始檔名（含副檔名），查不到時為 null。 */
+    public String displayName;
     /** 音軌的 extractor 索引與顯示說明（同序）。 */
     public List<Integer> audioTracks = new ArrayList<>();
     public List<String> audioDesc = new ArrayList<>();
@@ -26,6 +28,11 @@ public class VideoInfo {
 
     public static VideoInfo analyze(Context ctx, Uri uri) throws Exception {
         VideoInfo info = new VideoInfo();
+        try (android.database.Cursor c = ctx.getContentResolver().query(uri,
+                new String[]{android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) info.displayName = c.getString(0);
+        } catch (Exception ignored) { }
+        if (info.displayName == null) info.displayName = uri.getLastPathSegment();
         try (ParcelFileDescriptor pfd = ctx.getContentResolver().openFileDescriptor(uri, "r")) {
             if (pfd == null) throw new IllegalStateException("無法開啟檔案");
             info.sizeBytes = pfd.getStatSize();

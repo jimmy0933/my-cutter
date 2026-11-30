@@ -113,7 +113,7 @@ public class ExportService extends Service {
                     }
                 }
             });
-            String where = publish(this, tmp, webm);
+            String where = publish(this, tmp, webm, job.info.displayName);
             msg = String.format(Locale.US, "完成：%s\n原檔 %s → 輸出 %s（約省 %d%%）",
                     where, MainActivity.size(job.info.sizeBytes), MainActivity.size(r.outBytes),
                     job.info.sizeBytes > 0 ? (int) (100 - r.outBytes * 100.0 / job.info.sizeBytes) : 0);
@@ -188,9 +188,20 @@ public class ExportService extends Service {
     // ------------------------------------------------------------ output
 
     /** 把暫存檔複製到公開的 Movies/MyCutter（Android 10+ 走 MediaStore），回傳位置描述。 */
-    static String publish(Context ctx, File tmp, boolean webm) throws Exception {
-        String name = "cut_" + new java.text.SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new java.util.Date())
-                + (webm ? ".webm" : ".mp4");
+    /** 輸出檔名：cut_ + 原檔名（副檔名依實際輸出容器）。 */
+    static String outputName(String original, boolean webm) {
+        String base = original;
+        if (base == null || base.trim().isEmpty()) {
+            base = new java.text.SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new java.util.Date());
+        }
+        int dot = base.lastIndexOf('.');
+        if (dot > 0) base = base.substring(0, dot);
+        base = base.replaceAll("[\\\\/:*?\"<>|]", "_");
+        return "cut_" + base + (webm ? ".webm" : ".mp4");
+    }
+
+    static String publish(Context ctx, File tmp, boolean webm, String originalName) throws Exception {
+        String name = outputName(originalName, webm);
         if (Build.VERSION.SDK_INT >= 29) {
             ContentValues cv = new ContentValues();
             cv.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
@@ -212,6 +223,10 @@ public class ExportService extends Service {
         //noinspection ResultOfMethodCallIgnored
         dir.mkdirs();
         File dst = new File(dir, name);
+        for (int n = 1; dst.exists(); n++) {
+            int dot = name.lastIndexOf('.');
+            dst = new File(dir, name.substring(0, dot) + "_" + n + name.substring(dot));
+        }
         try (InputStream in = new FileInputStream(tmp); OutputStream os = new FileOutputStream(dst)) {
             copy(in, os);
         }
