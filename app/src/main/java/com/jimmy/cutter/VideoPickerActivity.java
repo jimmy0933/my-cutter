@@ -45,7 +45,7 @@ public class VideoPickerActivity extends Activity {
     private static final int BG = 0xFF0F1115, CARD = 0xFF1A1D23, TEXT = 0xFFE8EAED, MUTED = 0xFF9AA0A6,
             TONAL = 0xFF2A2E36, ACCENT = 0xFFFF7043;
     private static final int REQ_PERM = 7;
-    private static final String[] SORTS = {"日期（新→舊）", "日期（舊→新）", "大小（大→小）", "時長（長→短）", "名稱 A→Z"};
+    private static final String[] SORT_NAMES = {"新增日期", "大小", "時長", "名稱"};
 
     static final class Item {
         long id, durationMs, size, dateSec;
@@ -60,8 +60,11 @@ public class VideoPickerActivity extends Activity {
     private final LruCache<Long, Bitmap> thumbs = new LruCache<>(120);
 
     private String query = "", bucketFilter = null;
-    private int sort = 0;
-    private Button btnBucket, btnSort;
+    /** 0=新增日期 1=大小 2=時長 3=名稱；asc=true 為由小到大／舊到新／A→Z。預設：新增日期，新到舊。 */
+    private int sortKey = 0;
+    private boolean asc = false;
+    private Button btnBucket;
+    private final Button[] sortBtns = new Button[4];
     private TextView count, empty;
     private BaseAdapter adapter;
 
@@ -132,7 +135,7 @@ public class VideoPickerActivity extends Activity {
         root.setPadding(dp(14), dp(16), dp(14), 0);
 
         TextView title = new TextView(this);
-        title.setText("影片庫");
+        title.setText("相簿");
         title.setTextSize(22);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextColor(TEXT);
@@ -158,26 +161,41 @@ public class VideoPickerActivity extends Activity {
         sp.topMargin = dp(10);
         root.addView(search, sp);
 
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
         btnBucket = chip("全部資料夾");
-        btnSort = chip(SORTS[0]);
-        LinearLayout.LayoutParams a = new LinearLayout.LayoutParams(0, -2, 1f);
-        a.rightMargin = dp(4);
-        LinearLayout.LayoutParams c = new LinearLayout.LayoutParams(0, -2, 1f);
-        c.leftMargin = dp(4);
-        row.addView(btnBucket, a);
-        row.addView(btnSort, c);
-        LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(-1, -2);
-        rp.topMargin = dp(8);
-        root.addView(row, rp);
-
+        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(-1, -2);
+        bp.topMargin = dp(8);
+        root.addView(btnBucket, bp);
         btnBucket.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { chooseBucket(); }
         });
-        btnSort.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { chooseSort(); }
-        });
+
+        // 排序：一排直接點選，再點一次同一個切換方向
+        LinearLayout sortRow = new LinearLayout(this);
+        sortRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < SORT_NAMES.length; i++) {
+            final int key = i;
+            Button b = chip(SORT_NAMES[i]);
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    if (sortKey == key) {
+                        asc = !asc;
+                    } else {
+                        sortKey = key;
+                        asc = key == 3; // 名稱預設 A→Z，其餘預設由大到小／新到舊
+                    }
+                    refresh();
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1f);
+            lp.leftMargin = dp(2);
+            lp.rightMargin = dp(2);
+            sortRow.addView(b, lp);
+            sortBtns[i] = b;
+        }
+        LinearLayout.LayoutParams srp = new LinearLayout.LayoutParams(-1, -2);
+        srp.topMargin = dp(8);
+        root.addView(sortRow, srp);
+        paintSortChips();
 
         count = new TextView(this);
         count.setTextColor(MUTED);
@@ -222,14 +240,16 @@ public class VideoPickerActivity extends Activity {
         return new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert);
     }
 
-    private void chooseSort() {
-        dialog().setTitle("排序").setItems(SORTS, new android.content.DialogInterface.OnClickListener() {
-            @Override public void onClick(android.content.DialogInterface d, int which) {
-                sort = which;
-                btnSort.setText(SORTS[which]);
-                refresh();
-            }
-        }).show();
+    private void paintSortChips() {
+        for (int i = 0; i < sortBtns.length; i++) {
+            boolean on = i == sortKey;
+            GradientDrawable g = new GradientDrawable();
+            g.setColor(on ? ACCENT : TONAL);
+            g.setCornerRadius(dp(12));
+            sortBtns[i].setBackground(g);
+            sortBtns[i].setTextColor(on ? 0xFF1A1208 : TEXT);
+            sortBtns[i].setText(SORT_NAMES[i] + (on ? (asc ? " ↑" : " ↓") : ""));
+        }
     }
 
     private void chooseBucket() {
@@ -294,15 +314,17 @@ public class VideoPickerActivity extends Activity {
         }
         Collections.sort(shown, new Comparator<Item>() {
             @Override public int compare(Item x, Item y) {
-                switch (sort) {
-                    case 1: return Long.compare(x.dateSec, y.dateSec);
-                    case 2: return Long.compare(y.size, x.size);
-                    case 3: return Long.compare(y.durationMs, x.durationMs);
-                    case 4: return String.valueOf(x.name).compareToIgnoreCase(String.valueOf(y.name));
-                    default: return Long.compare(y.dateSec, x.dateSec);
+                int r;
+                switch (sortKey) {
+                    case 1: r = Long.compare(x.size, y.size); break;
+                    case 2: r = Long.compare(x.durationMs, y.durationMs); break;
+                    case 3: r = String.valueOf(x.name).compareToIgnoreCase(String.valueOf(y.name)); break;
+                    default: r = Long.compare(x.dateSec, y.dateSec); break;
                 }
+                return asc ? r : -r;
             }
         });
+        paintSortChips();
         count.setText(shown.size() + " 部影片");
         empty.setText(all.isEmpty() ? "找不到影片" : "沒有符合的影片");
         empty.setVisibility(shown.isEmpty() ? View.VISIBLE : View.GONE);

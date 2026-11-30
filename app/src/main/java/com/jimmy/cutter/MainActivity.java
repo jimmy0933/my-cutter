@@ -175,9 +175,6 @@ public class MainActivity extends Activity implements View.OnClickListener {
     @Override public void onClick(View v) {
         switch (v.getId()) {
             case A_LIBRARY: startActivityForResult(new Intent(this, VideoPickerActivity.class), REQ_PICK); break;
-            case A_PICK: pick(); break;
-            case A_GALLERY: pickGallery(); break;
-            case A_CHOOSER: pickChooser(); break;
             case A_PLAY: togglePlay(); break;
             case A_PREV: jumpKeyframe(false); break;
             case A_NEXT: jumpKeyframe(true); break;
@@ -210,14 +207,8 @@ public class MainActivity extends Activity implements View.OnClickListener {
         pickCard.addView(text("選擇影片", 13, MUTED, false));
         LinearLayout pickRow = row();
         pickRow.setPadding(0, dp(8), 0, 0);
-        addWeighted(pickRow, button("影片庫（推薦）", A_LIBRARY, 0));
+        addWeighted(pickRow, button("相簿", A_LIBRARY, 0));
         pickCard.addView(pickRow);
-        LinearLayout pickRow2 = row();
-        pickRow2.setPadding(0, dp(6), 0, 0);
-        addWeighted(pickRow2, button("檔案", A_PICK, 1));
-        addWeighted(pickRow2, button("相簿", A_GALLERY, 1));
-        addWeighted(pickRow2, button("其他來源", A_CHOOSER, 1));
-        pickCard.addView(pickRow2);
         infoLabel = text("尚未選擇影片", 12, MUTED, false);
         infoLabel.setPadding(0, dp(10), 0, 0);
         pickCard.addView(infoLabel);
@@ -264,10 +255,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
         btnSegsL = button("片段/匯出", A_SEGS, 1);
 
         pickBar = row();
-        addWeighted(pickBar, button("影片庫", A_LIBRARY, 0));
-        addWeighted(pickBar, button("檔案", A_PICK, 1));
-        addWeighted(pickBar, button("相簿", A_GALLERY, 1));
-        addWeighted(pickBar, button("其他來源", A_CHOOSER, 1));
+        addWeighted(pickBar, button("相簿", A_LIBRARY, 0));
 
         // 選取
         LinearLayout sel = selCard = card();
@@ -626,32 +614,6 @@ public class MainActivity extends Activity implements View.OnClickListener {
     }
 
     // ---------------------------------------------------------------- actions
-
-    private void pick() {
-        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-        i.addCategory(Intent.CATEGORY_OPENABLE);
-        i.setType("video/*");
-        startActivityForResult(i, REQ_PICK);
-    }
-
-    /** 從媒體庫（相簿）選；在 Samsung 安全資料夾內會顯示該空間自己的相簿。 */
-    private void pickGallery() {
-        Intent i = new Intent(Intent.ACTION_PICK, MediaStore.Video.Media.EXTERNAL_CONTENT_URI);
-        i.setType("video/*");
-        try {
-            startActivityForResult(i, REQ_PICK);
-        } catch (Exception e) {
-            toast("找不到相簿應用程式，請改用其他來源");
-        }
-    }
-
-    /** 讓系統列出所有可選來源（含安全資料夾內的「我的檔案」等）。 */
-    private void pickChooser() {
-        Intent i = new Intent(Intent.ACTION_GET_CONTENT);
-        i.addCategory(Intent.CATEGORY_OPENABLE);
-        i.setType("video/*");
-        startActivityForResult(Intent.createChooser(i, "選擇影片來源"), REQ_PICK);
-    }
 
     @Override protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
