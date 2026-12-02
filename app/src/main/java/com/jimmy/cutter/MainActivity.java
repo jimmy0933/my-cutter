@@ -57,7 +57,8 @@ public class MainActivity extends Activity implements View.OnClickListener {
 
     private VideoView video;
     private TextView timeLabel, infoLabel, selLabel, status;
-    private Button btnPlay, btnExport, btnStart, btnEnd, btnGear, btnPrevL, btnNextL, btnAddL, btnSegsL;
+    private Button btnPlay, btnExport, btnStart, btnEnd, btnGear, btnAddL, btnSegsL;
+    private android.widget.ImageButton btnPrevL, btnNextL;
     private LinearLayout landBar;
     private Dialog segDialog;
     private LinearLayout segList;
@@ -165,6 +166,31 @@ public class MainActivity extends Activity implements View.OnClickListener {
         return r;
     }
 
+    /** 純圖示按鈕（無文字）。 */
+    private android.widget.ImageButton iconButton(int res, int action, String description) {
+        android.widget.ImageButton b = new android.widget.ImageButton(this);
+        b.setImageResource(res);
+        b.setScaleType(android.widget.ImageView.ScaleType.CENTER_INSIDE);
+        b.setBackground(round(TONAL, 12));
+        b.setPadding(dp(4), dp(8), dp(4), dp(8));
+        b.setStateListAnimator(null);
+        b.setContentDescription(description);
+        b.setId(action);
+        b.setOnClickListener(this);
+        return b;
+    }
+
+    private void addWeighted(LinearLayout r, View v, float weight) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, weight);
+        lp.leftMargin = dp(3);
+        lp.rightMargin = dp(3);
+        r.addView(v, lp);
+    }
+
+    private void addGap(LinearLayout r) {
+        r.addView(new View(this), new LinearLayout.LayoutParams(dp(14), 1));
+    }
+
     private void addWeighted(LinearLayout r, View v) {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1f);
         lp.leftMargin = dp(3);
@@ -249,8 +275,8 @@ public class MainActivity extends Activity implements View.OnClickListener {
 
         // 橫向專用：把所有操作併成一排
         landBar = row();
-        btnPrevL = button("◀ 關鍵幀", A_PREV, 1);
-        btnNextL = button("關鍵幀 ▶", A_NEXT, 1);
+        btnPrevL = iconButton(R.drawable.ic_key_prev, A_PREV, "上一個關鍵幀");
+        btnNextL = iconButton(R.drawable.ic_key_next, A_NEXT, "下一個關鍵幀");
         btnAddL = button("＋ 片段", A_ADD, 0);
         btnSegsL = button("片段/匯出", A_SEGS, 1);
 
@@ -357,7 +383,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
         timeline.setCompact(land);
         applyImmersive(land);
 
-        Button[] bs = {btnStart, btnPlay, btnEnd, btnPrevL, btnNextL, btnAddL, btnSegsL, btnGear};
+        Button[] bs = {btnStart, btnPlay, btnEnd, btnAddL, btnSegsL, btnGear};
         for (Button b : bs) compact(b, land);
         for (int i = 0; i < pickBar.getChildCount(); i++) compact((Button) pickBar.getChildAt(i), land);
 
@@ -372,13 +398,18 @@ public class MainActivity extends Activity implements View.OnClickListener {
             sl.topMargin = dp(6);
             frame.addView(selLabel, sl);
 
-            addWeighted(landBar, btnPrevL);
-            addWeighted(landBar, btnStart);
-            addWeighted(landBar, btnPlay);
-            addWeighted(landBar, btnEnd);
-            addWeighted(landBar, btnNextL);
-            addWeighted(landBar, btnAddL);
-            addWeighted(landBar, btnSegsL);
+            // 三組：①看畫面（上一關鍵幀／播放／下一關鍵幀）②標記（起點／終點／加入）③管理（片段/匯出）
+            btnStart.setText("[ 起點");
+            btnEnd.setText("終點 ]");
+            addWeighted(landBar, btnPrevL, 0.7f);
+            addWeighted(landBar, btnPlay, 1.4f);
+            addWeighted(landBar, btnNextL, 0.7f);
+            addGap(landBar);
+            addWeighted(landBar, btnStart, 1f);
+            addWeighted(landBar, btnEnd, 1f);
+            addWeighted(landBar, btnAddL, 1.2f);
+            addGap(landBar);
+            addWeighted(landBar, btnSegsL, 1.4f);
             landBar.setPadding(0, dp(4), 0, 0);
             player.addView(landBar, new LinearLayout.LayoutParams(-1, -2));
 
@@ -400,6 +431,8 @@ public class MainActivity extends Activity implements View.OnClickListener {
             timeLabel.setPadding(0, 0, 0, 0);
             player.addView(timeLabel, new LinearLayout.LayoutParams(-1, -2));
 
+            btnStart.setText("[ 設為起點");
+            btnEnd.setText("設為終點 ]");
             addWeighted(ctrlRow, btnStart);
             addWeighted(ctrlRow, btnPlay);
             addWeighted(ctrlRow, btnEnd);
