@@ -5,7 +5,6 @@ import android.app.Dialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
-import android.content.ContentValues;
 import android.content.Intent;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
@@ -17,10 +16,8 @@ import android.media.MediaPlayer;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
-import android.provider.MediaStore;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -34,10 +31,6 @@ import android.widget.TextView;
 import android.widget.Toast;
 import android.widget.VideoView;
 
-import java.io.File;
-import java.io.FileInputStream;
-import java.io.InputStream;
-import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -45,7 +38,8 @@ import java.util.Locale;
 public class MainActivity extends Activity implements View.OnClickListener {
     private static final int REQ_PICK = 1;
     private static final int A_PICK = 1, A_PLAY = 2, A_PREV = 3, A_NEXT = 4, A_START = 5,
-            A_END = 6, A_ADD = 7, A_EXPORT = 8, A_GALLERY = 9, A_CHOOSER = 10, A_LIBRARY = 11, A_SEGS = 12, A_SETTINGS = 13;
+            A_END = 6, A_ADD = 7, A_EXPORT = 8, A_STEP_BACK = 9, A_STEP_FWD = 10, A_LIBRARY = 11, A_SEGS = 12, A_SETTINGS = 13,
+            A_CANCEL = 14;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final List<long[]> segments = new ArrayList<>();
@@ -54,10 +48,20 @@ public class MainActivity extends Activity implements View.OnClickListener {
     private VideoInfo info;
     private long selStartUs = 0, selEndUs = 0;
     private boolean seeking;
+    /** 目前位置。播放中以播放器為準，暫停時以最後一次定位為準（不受播放器重建影響）。 */
+    private long curUs;
+    private MediaPlayer mediaPlayer;
+    private boolean resumePlay;
+    /** 每次載入影片遞增，讓較早的分析結果作廢。 */
+    private int loadSeq;
+    /** 正在修改的片段索引，-1 = 沒有。 */
+    private int editing = -1;
+    /** 系統重建畫面後要還原的編輯狀態，分析完成後套用。 */
+    private Bundle restore;
 
     private VideoView video;
     private TextView timeLabel, infoLabel, selLabel, status;
-    private Button btnPlay, btnExport, btnStart, btnEnd, btnGear, btnAddL, btnSegsL;
+    private Button btnPlay, btnExport, btnCancel, btnStart, btnEnd, btnGear, btnAdd, btnAddL, btnSegsL, btnBackL, btnFwdL;
     private android.widget.ImageButton btnPrevL, btnNextL;
     private LinearLayout landBar;
     private Dialog segDialog;
@@ -68,10 +72,11 @@ public class MainActivity extends Activity implements View.OnClickListener {
     private final Runnable ticker = new Runnable() {
         @Override public void run() {
             if (video != null && info != null && !seeking) {
-                int pos = video.getCurrentPosition();
+                int pos = (int) (posUs() / 1000);
                 timeline.setPositionMs(pos);
                 updateTime(pos);
             }
+            if (video != null) showPlaying(video.isPlaying());
             ui.postDelayed(this, 150);
         }
     };
@@ -90,7 +95,78 @@ public class MainActivity extends Activity implements View.OnClickListener {
         refreshSegments();
         String last = CrashReporter.consume(this);
         if (last != null) status.setText("上次閃退原因（請截圖回報）：\n" + last);
-        ui.post(ticker);
+        ExportService.cleanLeftovers(this);
+        if (b != null && b.getParcelable("uri") != null) {
+            Uri u = b.getParcelable("uri");
+            load(u);
+            restore = b;
+        } else if (b == null) {
+            openShared(getIntent());
+        }
+    }
+
+    @Override protected void onNewIntent(Intent i) {
+        super.onNewIntent(i);
+        openShared(i);
+    }
+
+    /** 從其他 app「分享」或「開啟方式」帶進來的影片。 */
+    private void openShared(Intent i) {
+        if (i == null) return;
+        Uri u = null;
+        if (Intent.ACTION_SEND.equals(i.getAction())) u = i.getParcelableExtra(Intent.EXTRA_STREAM);
+        else if (Intent.ACTION_VIEW.equals(i.getAction())) u = i.getData();
+        if (u == null) return;
+        AppLog.i("LOAD", "由其他 app 開啟 " + u);
+        if ("content".equals(u.getScheme())) load(u);
+        else toast("無法開啟這種來源的影片");
+    }
+
+    @Override protected void onSaveInstanceState(Bundle o) {
+        super.onSaveInstanceState(o);
+        if (uri == null) return;
+        if (info == null) { // 還在分析：沿用尚未套用的還原資料
+            if (restore != null) {
+                o.putLongArray("segments", restore.getLongArray("segments"));
+                o.putLongArray("position", restore.getLongArray("position"));
+                o.putBooleanArray("audio", restore.getBooleanArray("audio"));
+            }
+            o.putParcelable("uri", uri);
+            return;
+        }
+        long[] flat = new long[segments.size() * 2];
+        for (int i = 0; i < segments.size(); i++) {
+            flat[2 * i] = segments.get(i)[0];
+            flat[2 * i + 1] = segments.get(i)[1];
+        }
+        boolean[] audio = new boolean[audioChecks.size()];
+        for (int i = 0; i < audio.length; i++) audio[i] = audioChecks.get(i).isChecked();
+        o.putParcelable("uri", uri);
+        o.putLongArray("segments", flat);
+        o.putLongArray("position", new long[]{selStartUs, selEndUs, curUs});
+        o.putBooleanArray("audio", audio);
+    }
+
+    private void applyRestore() {
+        Bundle b = restore;
+        restore = null;
+        if (b == null) return;
+        long[] flat = b.getLongArray("segments"), pos = b.getLongArray("position");
+        boolean[] audio = b.getBooleanArray("audio");
+        if (flat != null) {
+            for (int i = 0; i + 1 < flat.length; i += 2) segments.add(new long[]{flat[i], flat[i + 1]});
+        }
+        if (pos != null) {
+            selStartUs = pos[0];
+            selEndUs = pos[1];
+            seekTo(pos[2]);
+        }
+        if (audio != null && audio.length == audioChecks.size()) {
+            for (int i = 0; i < audio.length; i++) {
+                if (audioChecks.get(i).isEnabled()) audioChecks.get(i).setChecked(audio[i]);
+            }
+        }
+        refreshSegments();
     }
 
     @Override protected void onDestroy() {
@@ -204,6 +280,9 @@ public class MainActivity extends Activity implements View.OnClickListener {
             case A_PLAY: togglePlay(); break;
             case A_PREV: jumpKeyframe(false); break;
             case A_NEXT: jumpKeyframe(true); break;
+            case A_STEP_BACK: stepFrame(false); break;
+            case A_STEP_FWD: stepFrame(true); break;
+            case A_CANCEL: ExportService.cancel(); status.setText("取消中…"); break;
             case A_START: setStart(); break;
             case A_END: setEnd(); break;
             case A_ADD: addSegment(); break;
@@ -248,6 +327,34 @@ public class MainActivity extends Activity implements View.OnClickListener {
         fg.setCornerRadius(dp(12));
         frame.setBackground(fg);
         video = new VideoView(this);
+        video.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
+            @Override public void onPrepared(MediaPlayer mp) {
+                mediaPlayer = mp;
+                emptyHint.setVisibility(View.GONE);
+                // 切到背景或旋轉後播放器會重建，回到原本的位置
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        seekTo(curUs);
+                        if (resumePlay) video.start();
+                        resumePlay = false;
+                    }
+                });
+            }
+        });
+        video.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
+            @Override public void onCompletion(MediaPlayer mp) {
+                if (info != null) curUs = info.durationUs;
+            }
+        });
+        video.setOnErrorListener(new MediaPlayer.OnErrorListener() {
+            @Override public boolean onError(MediaPlayer mp, int what, int extra) {
+                AppLog.i("PLAY", "預覽失敗 what=" + what + " extra=" + extra);
+                mediaPlayer = null;
+                emptyHint.setText("這支影片無法預覽，仍可用時間軸剪輯");
+                emptyHint.setVisibility(View.VISIBLE);
+                return true;
+            }
+        });
         frame.addView(video, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
         emptyHint = text("預覽區", 14, MUTED, false);
         frame.addView(emptyHint, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
@@ -257,8 +364,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
         timeline.setOnSeek(new TimelineView.OnSeek() {
             @Override public void onSeek(int ms, boolean finished) {
                 seeking = !finished;
-                video.seekTo(ms);
-                updateTime(ms);
+                seekTo(ms * 1000L);
             }
         });
         player.addView(timeline, new LinearLayout.LayoutParams(-1, -2));
@@ -277,6 +383,10 @@ public class MainActivity extends Activity implements View.OnClickListener {
         landBar = row();
         btnPrevL = iconButton(R.drawable.ic_key_prev, A_PREV, "上一個關鍵幀");
         btnNextL = iconButton(R.drawable.ic_key_next, A_NEXT, "下一個關鍵幀");
+        btnBackL = button("−1", A_STEP_BACK, 1);
+        btnBackL.setContentDescription("前一幀");
+        btnFwdL = button("+1", A_STEP_FWD, 1);
+        btnFwdL.setContentDescription("後一幀");
         btnAddL = button("＋ 片段", A_ADD, 0);
         btnSegsL = button("片段/匯出", A_SEGS, 1);
 
@@ -294,11 +404,17 @@ public class MainActivity extends Activity implements View.OnClickListener {
         addWeighted(r2, button("◀ 上個關鍵幀", A_PREV, 1));
         addWeighted(r2, button("下個關鍵幀 ▶", A_NEXT, 1));
         sel.addView(r2);
+        LinearLayout r2b = row();
+        r2b.setPadding(0, dp(8), 0, 0);
+        addWeighted(r2b, button("−1 幀", A_STEP_BACK, 1));
+        addWeighted(r2b, button("+1 幀", A_STEP_FWD, 1));
+        sel.addView(r2b);
         LinearLayout r3 = row();
         r3.setPadding(0, dp(8), 0, 0);
-        addWeighted(r3, button("＋ 加入片段", A_ADD, 0));
+        btnAdd = button("＋ 加入片段", A_ADD, 0);
+        addWeighted(r3, btnAdd);
         sel.addView(r3);
-        sel.addView(text("起點自動對齊關鍵幀；終點可在任意幀。", 11, MUTED, false));
+        sel.addView(text("起點自動對齊關鍵幀；終點可在任意幀，包含畫面上這一幀。", 11, MUTED, false));
 
         // 片段列表
         segCard = card();
@@ -328,6 +444,11 @@ public class MainActivity extends Activity implements View.OnClickListener {
         LinearLayout.LayoutParams pl = new LinearLayout.LayoutParams(-1, dp(6));
         pl.topMargin = dp(10);
         out.addView(progress, pl);
+        btnCancel = button("取消匯出", A_CANCEL, 2);
+        btnCancel.setVisibility(View.GONE);
+        LinearLayout.LayoutParams cl = new LinearLayout.LayoutParams(-1, -2);
+        cl.topMargin = dp(10);
+        out.addView(btnCancel, cl);
         status = text("", 13, TEXT, false);
         status.setPadding(0, dp(8), 0, 0);
         out.addView(status);
@@ -371,19 +492,19 @@ public class MainActivity extends Activity implements View.OnClickListener {
     private void applyLayout() {
         boolean land = getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
         // 重排版面會讓 VideoView 重建 surface，先記下播放狀態再還原
-        int pos = video.getCurrentPosition();
-        boolean playing = video.isPlaying();
+        posUs();
+        if (video.isPlaying()) resumePlay = true;
         if (segDialog != null && segDialog.isShowing()) segDialog.dismiss();
 
         View[] all = {headerRow, pickCard, player, selCard, segCard, outCard, pickBar, timeLabel, infoLabel,
-                selLabel, btnGear, btnStart, btnPlay, btnEnd, btnPrevL, btnNextL, btnAddL, btnSegsL, ctrlRow, landBar};
+                selLabel, btnGear, btnStart, btnPlay, btnEnd, btnPrevL, btnNextL, btnBackL, btnFwdL, btnAddL, btnSegsL, ctrlRow, landBar};
         for (View v : all) detach(v);
         ctrlRow.removeAllViews();
         landBar.removeAllViews();
         timeline.setCompact(land);
         applyImmersive(land);
 
-        Button[] bs = {btnStart, btnPlay, btnEnd, btnAddL, btnSegsL, btnGear};
+        Button[] bs = {btnStart, btnPlay, btnEnd, btnBackL, btnFwdL, btnAddL, btnSegsL, btnGear};
         for (Button b : bs) compact(b, land);
         for (int i = 0; i < pickBar.getChildCount(); i++) compact((Button) pickBar.getChildAt(i), land);
 
@@ -398,11 +519,13 @@ public class MainActivity extends Activity implements View.OnClickListener {
             sl.topMargin = dp(6);
             frame.addView(selLabel, sl);
 
-            // 三組：①看畫面（上一關鍵幀／播放／下一關鍵幀）②標記（起點／終點／加入）③管理（片段/匯出）
+            // 三組：①看畫面（上一關鍵幀／−1 幀／播放／+1 幀／下一關鍵幀）②標記（起點／終點／加入）③管理（片段/匯出）
             btnStart.setText("[ 起點");
             btnEnd.setText("終點 ]");
             addWeighted(landBar, btnPrevL, 0.7f);
+            addWeighted(landBar, btnBackL, 0.6f);
             addWeighted(landBar, btnPlay, 1.4f);
+            addWeighted(landBar, btnFwdL, 0.6f);
             addWeighted(landBar, btnNextL, 0.7f);
             addGap(landBar);
             addWeighted(landBar, btnStart, 1f);
@@ -466,11 +589,6 @@ public class MainActivity extends Activity implements View.OnClickListener {
             setContentView(scroll);
         }
         applyImmersive(land);
-
-        if (info != null && uri != null) {
-            video.seekTo(pos);
-            if (playing) video.start();
-        }
     }
 
     // ---------------------------------------------------------------- dialogs
@@ -591,10 +709,13 @@ public class MainActivity extends Activity implements View.OnClickListener {
         }
         for (int i = 0; i < vi.audioTracks.size(); i++) {
             CheckBox cb = new CheckBox(this);
-            cb.setText("音軌 " + (i + 1) + "：" + vi.audioDesc.get(i));
-            cb.setTextColor(TEXT);
+            boolean can = vi.audioSupported.get(i);
+            cb.setText("音軌 " + (i + 1) + "：" + vi.audioDesc.get(i)
+                    + (can ? "" : "（" + (vi.outWebm ? "WebM" : "MP4") + " 不支援此格式，無法保留）"));
+            cb.setEnabled(can);
+            cb.setTextColor(can ? TEXT : MUTED);
             cb.setTextSize(13);
-            cb.setChecked(true);
+            cb.setChecked(can);
             cb.setTag(vi.audioTracks.get(i));
             audioChecks.add(cb);
             audioBox.addView(cb);
@@ -602,7 +723,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
     }
 
     private void setExportEnabled(boolean on) {
-        on = on && !ExportService.running;
+        on = on && !ExportService.running && info != null && info.videoSupported;
         btnExport.setEnabled(on);
         btnExport.setAlpha(on ? 1f : 0.4f);
     }
@@ -614,6 +735,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
             TextView t = text("還沒有片段，設定起點與終點後按「加入片段」。", 12, MUTED, false);
             t.setPadding(0, dp(8), 0, 0);
             segList.addView(t);
+            if (info != null && !ExportService.running) status.setText("");
         }
         for (int i = 0; i < segments.size(); i++) {
             final int idx = i;
@@ -629,21 +751,62 @@ public class MainActivity extends Activity implements View.OnClickListener {
             t.setTypeface(Typeface.MONOSPACE);
             t.setPadding(dp(10), 0, 0, 0);
             r.addView(t, new LinearLayout.LayoutParams(0, -2, 1f));
-            Button del = button("刪除", 100 + i, 2);
-            del.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) { segments.remove(idx); refreshSegments(); }
-            });
-            r.addView(del);
             segList.addView(r);
+            LinearLayout ops = row();
+            ops.setPadding(dp(30), dp(4), 0, 0);
+            addSegOp(ops, "↑", OP_UP, idx, idx > 0);
+            addSegOp(ops, "↓", OP_DOWN, idx, idx < segments.size() - 1);
+            addSegOp(ops, editing == idx ? "取消修改" : "修改", OP_EDIT, idx, true);
+            addSegOp(ops, "刪除", OP_DELETE, idx, true);
+            segList.addView(ops);
         }
+        btnAdd.setText(editing < 0 ? "＋ 加入片段" : "更新片段 " + (editing + 1));
+        btnAddL.setText(editing < 0 ? "＋ 片段" : "更新 " + (editing + 1));
         btnSegsL.setText(segments.isEmpty() ? "片段/匯出" : "片段(" + segments.size() + ")/匯出");
         timeline.setSegments(segments);
         setExportEnabled(!segments.isEmpty());
-        if (!segments.isEmpty() && info != null) {
+        if (!segments.isEmpty() && info != null && !ExportService.running) {
             long est = info.durationUs > 0 ? (long) (info.sizeBytes * (sum / (double) info.durationUs)) : 0;
             status.setText(String.format(Locale.US, "合計 %s，預估輸出約 %s（原檔 %s）",
                     fmt(sum), size(est), size(info.sizeBytes)));
         }
+    }
+
+    private static final int OP_UP = 0, OP_DOWN = 1, OP_EDIT = 2, OP_DELETE = 3;
+
+    private void addSegOp(LinearLayout r, String label, final int op, final int idx, boolean enabled) {
+        Button b = button(label, 0, op == OP_DELETE ? 2 : 1);
+        b.setTextSize(12);
+        b.setPadding(dp(6), dp(7), dp(6), dp(7));
+        b.setEnabled(enabled);
+        b.setAlpha(enabled ? 1f : 0.3f);
+        b.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { segmentOp(op, idx); }
+        });
+        addWeighted(r, b);
+    }
+
+    private void segmentOp(int op, int idx) {
+        if (idx >= segments.size()) return;
+        if (op == OP_EDIT) {
+            if (editing == idx) {
+                editing = -1;
+            } else {
+                editing = idx;
+                selStartUs = segments.get(idx)[0];
+                selEndUs = segments.get(idx)[1];
+                updateSel();
+                video.pause();
+                seekTo(selStartUs);
+                toast("調整起點／終點後，按「更新」");
+                if (segDialog != null) segDialog.dismiss();
+            }
+        } else {
+            editing = -1; // 順序變了，索引不再可靠
+            if (op == OP_DELETE) segments.remove(idx);
+            else java.util.Collections.swap(segments, idx, op == OP_UP ? idx - 1 : idx + 1);
+        }
+        refreshSegments();
     }
 
     // ---------------------------------------------------------------- actions
@@ -659,24 +822,31 @@ public class MainActivity extends Activity implements View.OnClickListener {
         uri = u;
         info = null;
         AppLog.i("LOAD", "載入 " + u);
+        restore = null;
+        editing = -1;
         segments.clear();
         refreshSegments();
         setExportEnabled(false);
-        status.setText("分析關鍵幀中…");
+        if (!ExportService.running) status.setText("分析關鍵幀中…");
         infoLabel.setText("");
+        showAudioTracks(null);
+        timeline.setData(0, null);
+        curUs = selStartUs = selEndUs = 0;
+        updateSel();
+        updateTime(0);
+        resumePlay = false;
+        mediaPlayer = null;
+        emptyHint.setText("載入中…");
+        emptyHint.setVisibility(View.VISIBLE);
         video.setVideoURI(u);
-        video.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
-            @Override public void onPrepared(MediaPlayer mp) {
-                emptyHint.setVisibility(View.GONE);
-                btnPlay.setText("▶ 播放");
-            }
-        });
+        final int seq = ++loadSeq;
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
                     final VideoInfo vi = VideoInfo.analyze(MainActivity.this, u);
                     ui.post(new Runnable() {
                         @Override public void run() {
+                            if (seq != loadSeq) return; // 已改選別的影片
                             info = vi;
                             AppLog.videoSummary = vi.containerMime + " " + size(vi.sizeBytes) + " " + fmt(vi.durationUs)
                                     + " 關鍵幀" + vi.keyframes.length + " 旋轉" + vi.rotation + "\n" + vi.description;
@@ -689,59 +859,118 @@ public class MainActivity extends Activity implements View.OnClickListener {
                                     vi.containerMime, size(vi.sizeBytes), fmt(vi.durationUs),
                                     vi.keyframes.length, vi.rotation, vi.description));
                             updateSel();
-                            status.setText("起點會自動對齊到關鍵幀；終點可在任意幀。");
+                            if (!ExportService.running) {
+                                status.setText(vi.videoSupported ? "起點會自動對齊到關鍵幀；終點可在任意幀。"
+                                        : "這支影片的編碼無法無損寫入 MP4／WebM，不能匯出。");
+                            }
+                            if (!vi.videoSupported) toast("這支影片的編碼無法無損匯出");
+                            applyRestore();
                         }
                     });
                 } catch (final Exception e) {
                     AppLog.e("LOAD", "分析失敗", e);
                     ui.post(new Runnable() {
-                        @Override public void run() { status.setText("分析失敗：" + e.getMessage()); }
+                        @Override public void run() {
+                            if (seq == loadSeq) status.setText("分析失敗：" + e.getMessage());
+                        }
                     });
                 }
             }
         }).start();
     }
 
+    /** 目前位置（微秒）。 */
+    private long posUs() {
+        if (video.isPlaying()) curUs = video.getCurrentPosition() * 1000L;
+        return curUs;
+    }
+
+    private void showPlaying(boolean playing) {
+        String t = playing ? "⏸ 暫停" : "▶ 播放";
+        if (!t.contentEquals(btnPlay.getText())) btnPlay.setText(t);
+    }
+
+    /**
+     * 定位到指定時間。Android 8+ 用 SEEK_CLOSEST 顯示真正那一幀；
+     * 較舊版本只能停在前一個關鍵幀。
+     */
+    private void seekTo(long us) {
+        curUs = Math.max(0, info != null ? Math.min(us, info.durationUs) : us);
+        timeline.setPositionMs((int) (curUs / 1000));
+        updateTime(curUs / 1000);
+        if (mediaPlayer != null && Build.VERSION.SDK_INT >= 26) {
+            try { // API 26 的方法，編譯用的 android.jar 沒有，改用反射
+                // 播放器會顯示「時間 >= 目標」的第一幀，所以毫秒要無條件捨去，才不會跳過目標幀
+                MediaPlayer.class.getMethod("seekTo", long.class, int.class)
+                        .invoke(mediaPlayer, curUs / 1000, 3 /* SEEK_CLOSEST */);
+                return;
+            } catch (Exception e) { // 播放器已被 VideoView 釋放，重建後會再定位一次
+                mediaPlayer = null;
+            }
+        }
+        video.seekTo((int) ((curUs + 999) / 1000));
+    }
+
     private void togglePlay() {
         if (info == null) return;
-        if (video.isPlaying()) { video.pause(); btnPlay.setText("▶ 播放"); }
-        else { video.start(); btnPlay.setText("⏸ 暫停"); }
+        if (video.isPlaying()) {
+            posUs();
+            video.pause();
+            // 重新定位一次，讓畫面與記錄的位置是同一幀，設終點才準（舊版只能停在關鍵幀，不做）
+            if (Build.VERSION.SDK_INT >= 26) seekTo(curUs);
+        }
+        else video.start();
+        showPlaying(video.isPlaying());
     }
+
+    /** 畫面上這一幀所涵蓋的最後時間點；定位時間可能略早於該幀的時間戳。 */
+    private long frameEndUs() { return posUs() + info.frameUs - 1; }
 
     private void jumpKeyframe(boolean next) {
         if (info == null) return;
-        long curUs = video.getCurrentPosition() * 1000L;
-        long target = next ? info.nextKeyframe(curUs + 1000) : info.prevKeyframe(curUs - 1000);
+        long target = next ? info.nextKeyframe(frameEndUs()) : info.prevKeyframe(posUs() - 1000);
         if (target < 0) { toast(next ? "已是最後一個關鍵幀" : "已是第一個關鍵幀"); return; }
         video.pause();
-        btnPlay.setText("▶ 播放");
-        int ms = (int) ((target + 999) / 1000);
-        video.seekTo(ms);
-        timeline.setPositionMs(ms);
-        updateTime(ms);
+        seekTo(target);
+    }
+
+    private void stepFrame(boolean next) {
+        if (info == null) return;
+        long target = posUs() + (next ? info.frameUs : -info.frameUs);
+        video.pause();
+        seekTo(target);
     }
 
     private void setStart() {
         if (info == null) return;
-        long pos = video.getCurrentPosition() * 1000L;
-        selStartUs = info.snapBack(pos);
+        selStartUs = info.snapBack(frameEndUs());
         if (selEndUs <= selStartUs) selEndUs = info.durationUs;
         updateSel();
     }
 
     private void setEnd() {
         if (info == null) return;
-        long pos = video.getCurrentPosition() * 1000L;
-        if (pos <= selStartUs) { toast("終點必須在起點之後"); return; }
-        selEndUs = pos;
+        long end = Math.min(info.durationUs, frameEndUs());
+        if (posUs() <= selStartUs) { toast("終點必須在起點之後"); return; }
+        selEndUs = end;
         updateSel();
     }
 
     private void addSegment() {
         if (info == null) return;
         if (selEndUs <= selStartUs) { toast("終點必須在起點之後"); return; }
-        segments.add(new long[]{selStartUs, selEndUs});
-        AppLog.i("EDIT", "加入片段 " + selStartUs + " -> " + selEndUs);
+        int overlap = -1;
+        for (int i = 0; i < segments.size(); i++) {
+            if (i == editing) continue;
+            long[] s = segments.get(i);
+            if (s[0] == selStartUs && s[1] == selEndUs) { toast("這個範圍已經是片段 " + (i + 1)); return; }
+            if (overlap < 0 && selStartUs < s[1] && s[0] < selEndUs) overlap = i;
+        }
+        long[] seg = {selStartUs, selEndUs};
+        if (editing >= 0) segments.set(editing, seg); else segments.add(seg);
+        AppLog.i("EDIT", (editing >= 0 ? "更新片段" + (editing + 1) : "加入片段") + " " + selStartUs + " -> " + selEndUs);
+        editing = -1;
+        if (overlap >= 0) toast("與片段 " + (overlap + 1) + " 重疊，重疊處會重複出現");
         refreshSegments();
     }
 
@@ -756,18 +985,24 @@ public class MainActivity extends Activity implements View.OnClickListener {
 
     private final ExportService.Listener exportListener = new ExportService.Listener() {
         @Override public void onProgress(float f) {
-            progress.setVisibility(View.VISIBLE);
+            if (ExportService.isCancelling()) return;
+            showExporting(true);
             progress.setProgress((int) (f * 100));
             status.setText(String.format(Locale.US, "匯出中 %d%%（可切到背景或鎖屏）", (int) (f * 100)));
         }
+        @Override public void onCancelled(String message) {
+            showExporting(false);
+            status.setText(message);
+            setExportEnabled(!segments.isEmpty());
+        }
         @Override public void onDone(String message) {
-            progress.setVisibility(View.GONE);
+            showExporting(false);
             status.setText(message);
             setExportEnabled(!segments.isEmpty());
             toast("匯出完成");
         }
         @Override public void onError(String message) {
-            progress.setVisibility(View.GONE);
+            showExporting(false);
             status.setText(message);
             setExportEnabled(!segments.isEmpty());
             toast("匯出失敗，請看日誌");
@@ -778,9 +1013,24 @@ public class MainActivity extends Activity implements View.OnClickListener {
         super.onStart();
         ExportService.listener = exportListener;
         syncExport();
+        ui.removeCallbacks(ticker);
+        ui.post(ticker);
+    }
+
+    @Override protected void onPause() {
+        posUs(); // 離開畫面後播放器會被釋放，先記住位置
+        video.pause();
+        resumePlay = false;
+        super.onPause();
+    }
+
+    private void showExporting(boolean on) {
+        progress.setVisibility(on ? View.VISIBLE : View.GONE);
+        btnCancel.setVisibility(on ? View.VISIBLE : View.GONE);
     }
 
     @Override protected void onStop() {
+        ui.removeCallbacks(ticker);
         if (ExportService.listener == exportListener) ExportService.listener = null;
         super.onStop();
     }
@@ -789,13 +1039,17 @@ public class MainActivity extends Activity implements View.OnClickListener {
     private void syncExport() {
         if (ExportService.running) {
             setExportEnabled(false);
-            progress.setVisibility(View.VISIBLE);
+            showExporting(true);
             progress.setProgress((int) (ExportService.lastProgress * 100));
             status.setText(String.format(Locale.US, "匯出中 %d%%（背景執行中）", (int) (ExportService.lastProgress * 100)));
         } else if (ExportService.lastMessage != null) {
-            progress.setVisibility(View.GONE);
+            showExporting(false);
             status.setText(ExportService.lastMessage);
             ExportService.lastMessage = null;
+            setExportEnabled(!segments.isEmpty());
+        } else if (progress.getVisibility() == View.VISIBLE) { // 結果已由另一個畫面顯示
+            showExporting(false);
+            status.setText("匯出已結束");
             setExportEnabled(!segments.isEmpty());
         }
     }
@@ -817,7 +1071,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
         if (!ExportService.start(this, job)) { toast("已有匯出正在進行"); return; }
         setExportEnabled(false);
         progress.setProgress(0);
-        progress.setVisibility(View.VISIBLE);
+        showExporting(true);
         status.setText("匯出中 0%（可切到背景或鎖屏）");
     }
 

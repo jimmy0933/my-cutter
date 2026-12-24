@@ -36,7 +36,8 @@ jobs:
             echo "KEYSTORE=$HOME/.android/release.keystore" >> "$GITHUB_ENV"
             echo "Using release keystore from secrets"
           else
-            echo "::warning::KEYSTORE_BASE64 secret not set; signing with a throwaway debug key"
+            echo "::error::KEYSTORE_BASE64 secret not set; a throwaway key would produce an APK that cannot update the installed app"
+            exit 1
           fi
 
       - name: Build APK

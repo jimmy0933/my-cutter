@@ -102,6 +102,10 @@ public class TimelineView extends View {
         int ms = (int) (f * durationUs / 1000);
         int a = e.getActionMasked();
         if (a == MotionEvent.ACTION_DOWN) getParent().requestDisallowInterceptTouchEvent(true);
+        if (a == MotionEvent.ACTION_CANCEL) { // 被系統手勢打斷：停在最後位置並結束拖曳
+            if (listener != null) listener.onSeek((int) (positionUs / 1000), true);
+            return true;
+        }
         if (a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_MOVE || a == MotionEvent.ACTION_UP) {
             positionUs = ms * 1000L;
             invalidate();

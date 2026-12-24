@@ -8,37 +8,48 @@ import android.media.MediaMuxer;
 import android.net.Uri;
 import android.os.ParcelFileDescriptor;
 
-import java.io.File;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 
 /**
  * 無損剪輯：只做 stream copy（MediaExtractor -> MediaMuxer），不解碼、不重新編碼。
- * 起點必須是關鍵幀，片段會依序接在一起，輸出為同編碼、同容器（MP4 / WebM）。
+ * 起點必須是關鍵幀，片段會依序接在一起，輸出為同編碼（MP4 / WebM）。
  * 只保留第一條影片軌與使用者勾選的音軌，其餘軌道與 metadata 一律丟棄以瘦身。
  */
 public final class Cutter {
-    public interface Progress { void onProgress(float fraction); }
+    public interface Progress {
+        void onProgress(float fraction);
+        /** 回傳 true 會中止匯出並丟出 {@link Cancelled}。 */
+        boolean isCancelled();
+    }
 
-    public static final class Result {
-        public long outBytes;
-        public int keptTracks;
+    public static final class Cancelled extends Exception {
+        Cancelled() { super("已取消"); }
     }
 
     private static final long FRAME_GAP_US = 33_333L;
+    /** 終點之後最多往後找幾幀，看有沒有顯示時間仍在終點之前的 B-frame。 */
+    private static final int MAX_TAIL = 16;
 
     private Cutter() {}
 
-    /** @param segments 每個元素 {startUs, endUs}，startUs 應為關鍵幀時間 */
-    public static Result cut(Context ctx, Uri src, VideoInfo info, List<long[]> segments,
-                             java.util.Set<Integer> audioKeep, File out, Progress cb) throws Exception {
-        int fmt = info.containerMime.contains("webm")
-                ? MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM
-                : MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4;
+    /** 終點之後先暫存、還沒決定要不要寫入的影片 sample。 */
+    private static final class Held {
+        ByteBuffer data;
+        int size, flags;
+        long time;
+    }
 
-        long total = 0;
-        for (long[] s : segments) total += Math.max(1, s[1] - s[0]);
-
+    /**
+     * @param segments 每個元素 {startUs, endUs}，startUs 應為關鍵幀時間；endUs 含該時間點
+     * @param mux      尚未 start 的 muxer；無論成功或失敗，本方法都會 release
+     */
+    public static void cut(Context ctx, Uri src, VideoInfo info, List<long[]> segments,
+                           Set<Integer> audioKeep, MediaMuxer mux, Progress cb) throws Exception {
         long t0 = System.currentTimeMillis();
         AppLog.i("CUT", "開始匯出 segments=" + segments.size() + " audioKeep=" + audioKeep
                 + " container=" + info.containerMime + " rotation=" + info.rotation
@@ -49,95 +60,90 @@ public final class Cutter {
         }
 
         MediaExtractor ex = new MediaExtractor();
-        MediaMuxer mux = null;
-        boolean started = false;
-        Result res = new Result();
+        boolean started = false, ok = false;
         try (ParcelFileDescriptor pfd = ctx.getContentResolver().openFileDescriptor(src, "r")) {
             if (pfd == null) throw new IllegalStateException("無法開啟檔案");
             ex.setDataSource(pfd.getFileDescriptor());
-            mux = new MediaMuxer(out.getPath(), fmt);
-
-            int n = ex.getTrackCount();
-            int[] map = new int[n];
-            java.util.Arrays.fill(map, -1);
-            int videoTrack = -1, bufSize = 1 << 20;
-            for (int i = 0; i < n; i++) {
-                MediaFormat f = ex.getTrackFormat(i);
-                String mime = f.getString(MediaFormat.KEY_MIME);
-                boolean take = false;
-                if (mime.startsWith("video/") && videoTrack < 0) { videoTrack = i; take = true; }
-                else if (mime.startsWith("audio/") && audioKeep.contains(i)) { take = true; }
-                if (take) {
-                    map[i] = mux.addTrack(f);
-                    AppLog.i("CUT", "  加入軌道 src=" + i + " -> mux=" + map[i] + " " + f);
-                    ex.selectTrack(i);
-                    res.keptTracks++;
-                    if (f.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
-                        bufSize = Math.max(bufSize, f.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE));
-                    }
-                }
-            }
-            if (videoTrack < 0) throw new IllegalStateException("找不到影片軌");
-            bufSize = Math.max(bufSize, 8 << 20);
+            Session s = new Session(ex, mux, cb);
+            s.addTracks(audioKeep);
             if (info.rotation != 0) mux.setOrientationHint(info.rotation);
             mux.start();
             started = true;
+            s.run(segments);
+            ok = true;
+        } finally {
+            ex.release();
+            try {
+                // stop() 會寫入影片索引；失敗代表輸出檔是壞的，必須回報，不能當成完成
+                if (started) mux.stop();
+            } catch (RuntimeException e) {
+                if (ok) {
+                    AppLog.e("CUT", "mux.stop 失敗", e);
+                    throw new IllegalStateException("寫入影片索引失敗，輸出檔不完整", e);
+                }
+            } finally {
+                try { mux.release(); } catch (RuntimeException ignored) { }
+            }
+        }
+        AppLog.i("CUT", "寫入完成 耗時=" + (System.currentTimeMillis() - t0) + "ms");
+    }
 
+    private static final class Session {
+        final MediaExtractor ex;
+        final MediaMuxer mux;
+        final Progress cb;
+        final int n;
+        final int[] map;
+        final long[] lastOut;
+        final MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
+        int videoTrack = -1, bufSize = 8 << 20;
+        long written;
+
+        // 目前片段的狀態
+        int segNo;
+        long segStart, offset;
+        int[] cnt;
+        long[] lastRel;
+
+        Session(MediaExtractor ex, MediaMuxer mux, Progress cb) {
+            this.ex = ex;
+            this.mux = mux;
+            this.cb = cb;
+            n = ex.getTrackCount();
+            map = new int[n];
+            Arrays.fill(map, -1);
+            lastOut = new long[n];
+            Arrays.fill(lastOut, Long.MIN_VALUE);
+        }
+
+        void addTracks(Set<Integer> audioKeep) {
+            for (int i = 0; i < n; i++) {
+                MediaFormat f = ex.getTrackFormat(i);
+                String mime = String.valueOf(f.getString(MediaFormat.KEY_MIME));
+                boolean take = false;
+                if (mime.startsWith("video/") && videoTrack < 0) { videoTrack = i; take = true; }
+                else if (mime.startsWith("audio/") && audioKeep.contains(i)) { take = true; }
+                if (!take) continue;
+                map[i] = mux.addTrack(f);
+                AppLog.i("CUT", "  加入軌道 src=" + i + " -> mux=" + map[i] + " " + f);
+                if (f.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                    bufSize = Math.max(bufSize, f.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE));
+                }
+            }
+            if (videoTrack < 0) throw new IllegalStateException("找不到影片軌");
+        }
+
+        void run(List<long[]> segments) throws Cancelled {
+            long total = 0, doneUs = 0;
+            for (long[] s : segments) total += Math.max(1, s[1] - s[0]);
             ByteBuffer buf = ByteBuffer.allocate(bufSize);
-            MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
-            long offset = 0, doneUs = 0;
-            long[] lastOut = new long[n];
-            java.util.Arrays.fill(lastOut, Long.MIN_VALUE);
-            int segNo = 0;
-
             for (long[] seg : segments) {
                 segNo++;
-                long s = seg[0], e = seg[1];
-                int[] cnt = new int[n];
-                long[] lastRel = new long[n];
-                ex.seekTo(s, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
-                boolean[] done = new boolean[n];
-                int remaining = res.keptTracks;
-                while (remaining > 0) {
-                    int ti = ex.getSampleTrackIndex();
-                    if (ti < 0) break;
-                    long t = ex.getSampleTime();
-                    if (map[ti] < 0 || done[ti]) { ex.advance(); continue; }
-                    boolean isVideo = ti == videoTrack;
-                    if (t > e) {
-                        done[ti] = true;
-                        remaining--;
-                        ex.advance();
-                        continue;
-                    }
-                    if (t < s) { ex.advance(); continue; }
-                    bi.offset = 0;
-                    bi.size = ex.readSampleData(buf, 0);
-                    if (bi.size < 0) break;
-                    long outPts = t - s + offset;
-                    // 音訊等非影片軌必須嚴格遞增（影片有 B-frame，不在此限）
-                    if (!isVideo && lastOut[ti] != Long.MIN_VALUE && outPts <= lastOut[ti]) outPts = lastOut[ti] + 1;
-                    lastOut[ti] = Math.max(lastOut[ti], outPts);
-                    bi.presentationTimeUs = outPts;
-                    bi.flags = (ex.getSampleFlags() & MediaExtractor.SAMPLE_FLAG_SYNC) != 0
-                            ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
-                    try {
-                        mux.writeSampleData(map[ti], buf, bi);
-                    } catch (RuntimeException we) {
-                        AppLog.e("CUT", String.format(java.util.Locale.US,
-                                "writeSampleData 失敗 seg=%d track=%d(mux %d) srcT=%d outPts=%d size=%d flags=%d offset=%d "
-                                        + "cnt=%d lastRel=%d 已寫入=%d", segNo, ti, map[ti], t, outPts, bi.size,
-                                bi.flags, offset, cnt[ti], lastRel[ti], res.outBytes), we);
-                        throw we;
-                    }
-                    res.outBytes += bi.size;
-                    cnt[ti]++;
-                    lastRel[ti] = Math.max(lastRel[ti], t - s);
-                    if (isVideo) {
-                        if (cb != null) cb.onProgress(Math.min(1f, (doneUs + (t - s)) / (float) total));
-                    }
-                    ex.advance();
-                }
+                segStart = seg[0];
+                cnt = new int[n];
+                lastRel = new long[n];
+                copySegment(seg[1], buf, doneUs, total);
+
                 // 下一段的起點 = 本段所有軌道中最晚的一筆 + 一格，才不會讓任一軌的時間戳倒退
                 long maxRel = 0;
                 StringBuilder sb = new StringBuilder();
@@ -148,15 +154,73 @@ public final class Cutter {
                 }
                 AppLog.i("CUT", "  片段" + segNo + "完成" + sb + " offset=" + offset);
                 offset += maxRel + FRAME_GAP_US;
-                doneUs += Math.max(1, e - s);
+                doneUs += Math.max(1, seg[1] - seg[0]);
             }
-        } finally {
-            try { if (mux != null && started) mux.stop(); } catch (Exception ignored) { }
-            try { if (mux != null) mux.release(); } catch (Exception ignored) { }
-            ex.release();
         }
-        res.outBytes = out.length();
-        AppLog.i("CUT", "匯出完成 輸出=" + res.outBytes + " 耗時=" + (System.currentTimeMillis() - t0) + "ms");
-        return res;
+
+        private void copySegment(long end, ByteBuffer buf, long doneUs, long total) throws Cancelled {
+            int remaining = 0;
+            for (int i = 0; i < n; i++) if (map[i] >= 0) { ex.selectTrack(i); remaining++; }
+            ex.seekTo(segStart, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
+            List<Held> held = new ArrayList<>();
+            while (remaining > 0) {
+                if (cb.isCancelled()) throw new Cancelled();
+                int ti = ex.getSampleTrackIndex();
+                if (ti < 0) break;
+                long t = ex.getSampleTime();
+                boolean isVideo = ti == videoTrack;
+                boolean sync = (ex.getSampleFlags() & MediaExtractor.SAMPLE_FLAG_SYNC) != 0;
+                if (t < segStart) { ex.advance(); continue; }
+                if (t > end) {
+                    // 影片是解碼順序：終點之後的參考幀後面，可能還有要顯示在終點之前的 B-frame，
+                    // 所以先留著，等確認有人需要它才寫入。遇到下一個關鍵幀就不再往後找。
+                    if (isVideo && !sync && held.size() < MAX_TAIL) {
+                        held.add(hold(t, buf));
+                        ex.advance();
+                    } else {
+                        remaining--;
+                        ex.unselectTrack(ti); // 已結束的軌不必再讀
+                    }
+                    continue;
+                }
+                if (isVideo && !held.isEmpty()) {
+                    for (Held h : held) write(ti, h.data, h.size, h.time, h.flags);
+                    held.clear();
+                }
+                int size = ex.readSampleData(buf, 0);
+                if (size < 0) break;
+                write(ti, buf, size, t, sync ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
+                if (isVideo) cb.onProgress(Math.min(1f, (doneUs + (t - segStart)) / (float) total));
+                ex.advance();
+            }
+        }
+
+        private Held hold(long t, ByteBuffer buf) {
+            Held h = new Held();
+            h.size = Math.max(0, ex.readSampleData(buf, 0));
+            h.data = ByteBuffer.wrap(Arrays.copyOf(buf.array(), h.size));
+            h.time = t;
+            return h;
+        }
+
+        private void write(int ti, ByteBuffer data, int size, long t, int flags) {
+            long outPts = t - segStart + offset;
+            // 音訊等非影片軌必須嚴格遞增（影片有 B-frame，不在此限）
+            if (ti != videoTrack && lastOut[ti] != Long.MIN_VALUE && outPts <= lastOut[ti]) outPts = lastOut[ti] + 1;
+            lastOut[ti] = Math.max(lastOut[ti], outPts);
+            bi.set(0, size, outPts, flags);
+            try {
+                mux.writeSampleData(map[ti], data, bi);
+            } catch (RuntimeException we) {
+                AppLog.e("CUT", String.format(Locale.US,
+                        "writeSampleData 失敗 seg=%d track=%d(mux %d) srcT=%d outPts=%d size=%d flags=%d offset=%d "
+                                + "cnt=%d lastRel=%d 已寫入=%d 剩餘空間=%d", segNo, ti, map[ti], t, outPts, size,
+                        flags, offset, cnt[ti], lastRel[ti], written, ExportService.freeBytes()), we);
+                throw we;
+            }
+            written += size;
+            cnt[ti]++;
+            lastRel[ti] = Math.max(lastRel[ti], t - segStart);
+        }
     }
 }

@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ContentUris;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Bitmap;
@@ -57,12 +58,18 @@ public class VideoPickerActivity extends Activity {
     private final List<Item> shown = new ArrayList<>();
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService pool = Executors.newFixedThreadPool(3);
-    private final LruCache<Long, Bitmap> thumbs = new LruCache<>(120);
+    private final LruCache<Long, Bitmap> thumbs = new LruCache<Long, Bitmap>(
+            (int) (Runtime.getRuntime().maxMemory() / 1024 / 8)) {
+        @Override protected int sizeOf(Long k, Bitmap b) { return Math.max(1, b.getByteCount() / 1024); }
+    };
 
     private String query = "", bucketFilter = null;
     /** 0=新增日期 1=大小 2=時長 3=名稱；asc=true 為由小到大／舊到新／A→Z。預設：新增日期，新到舊。 */
     private int sortKey = 0;
     private boolean asc = false;
+    private boolean loaded;
+    private String loadError;
+    private Button btnPerm;
     private Button btnBucket;
     private final Button[] sortBtns = new Button[4];
     private TextView count, empty;
@@ -75,9 +82,19 @@ public class VideoPickerActivity extends Activity {
         AppLog.init(this);
         getWindow().setStatusBarColor(BG);
         getWindow().setNavigationBarColor(BG);
+        sortKey = Math.max(0, Math.min(SORT_NAMES.length - 1, prefs().getInt("sortKey", 0)));
+        asc = prefs().getBoolean("asc", false);
         buildUi();
-        if (hasPermission()) load(); else requestPermission();
+        if (!hasPermission()) requestPermission();
     }
+
+    /** 從系統設定頁開完權限回來時，也會在這裡載入。 */
+    @Override protected void onResume() {
+        super.onResume();
+        if (!loaded && hasPermission()) load();
+    }
+
+    private SharedPreferences prefs() { return getSharedPreferences("picker", MODE_PRIVATE); }
 
     @Override protected void onDestroy() {
         pool.shutdownNow();
@@ -99,11 +116,22 @@ public class VideoPickerActivity extends Activity {
 
     @Override public void onRequestPermissionsResult(int req, String[] perms, int[] res) {
         AppLog.i("PICKER", "權限結果 granted=" + (res.length > 0 && res[0] == PackageManager.PERMISSION_GRANTED));
-        if (req == REQ_PERM && res.length > 0 && res[0] == PackageManager.PERMISSION_GRANTED) {
-            load();
+        if (hasPermission()) {
+            if (!loaded) load();
         } else {
-            empty.setText("需要「讀取影片」權限才能列出影片。\n可返回改用「檔案」或「相簿」。");
+            empty.setText("需要「讀取影片」權限才能列出影片。");
             empty.setVisibility(View.VISIBLE);
+            btnPerm.setText(shouldShowRequestPermissionRationale(permName()) ? "再試一次" : "前往設定開啟權限");
+            btnPerm.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void retryPermission() {
+        if (shouldShowRequestPermissionRationale(permName())) {
+            requestPermission();
+        } else { // 已被設為不再詢問，只能到系統設定開啟
+            startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", getPackageName(), null)));
         }
     }
 
@@ -183,6 +211,7 @@ public class VideoPickerActivity extends Activity {
                         sortKey = key;
                         asc = key == 3; // 名稱預設 A→Z，其餘預設由大到小／新到舊
                     }
+                    prefs().edit().putInt("sortKey", sortKey).putBoolean("asc", asc).apply();
                     refresh();
                 }
             });
@@ -232,6 +261,15 @@ public class VideoPickerActivity extends Activity {
             empty.setGravity(Gravity.CENTER);
             empty.setVisibility(View.GONE);
             f.addView(empty, new android.widget.FrameLayout.LayoutParams(-1, -1));
+            btnPerm = chip("");
+            btnPerm.setVisibility(View.GONE);
+            btnPerm.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { retryPermission(); }
+            });
+            android.widget.FrameLayout.LayoutParams bl =
+                    new android.widget.FrameLayout.LayoutParams(-2, -2, Gravity.CENTER);
+            bl.topMargin = dp(56);
+            f.addView(btnPerm, bl);
             return f;
         }
     }
@@ -269,17 +307,23 @@ public class VideoPickerActivity extends Activity {
     // ------------------------------------------------------------ data
 
     private void load() {
+        loaded = true;
+        btnPerm.setVisibility(View.GONE);
         empty.setText("載入中…");
         empty.setVisibility(View.VISIBLE);
         new Thread(new Runnable() {
             @Override public void run() {
                 final List<Item> found = new ArrayList<>();
+                String err = null;
                 String[] cols = {MediaStore.Video.Media._ID, MediaStore.Video.Media.DISPLAY_NAME,
                         MediaStore.Video.Media.DURATION, MediaStore.Video.Media.SIZE,
                         MediaStore.Video.Media.DATE_ADDED, MediaStore.Video.Media.BUCKET_DISPLAY_NAME};
                 try (Cursor cur = getContentResolver().query(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cols,
                         null, null, MediaStore.Video.Media.DATE_ADDED + " DESC")) {
-                    if (cur != null) {
+                    if (cur == null) {
+                        err = "媒體庫沒有回應";
+                        AppLog.i("PICKER", "媒體庫查詢回傳 null");
+                    } else {
                         while (cur.moveToNext()) {
                             Item it = new Item();
                             it.id = cur.getLong(0);
@@ -292,10 +336,15 @@ public class VideoPickerActivity extends Activity {
                             found.add(it);
                         }
                     }
-                } catch (Exception ignored) { }
+                } catch (Exception e) {
+                    err = String.valueOf(e.getMessage());
+                    AppLog.e("PICKER", "媒體庫查詢失敗", e);
+                }
+                final String error = err;
                 ui.post(new Runnable() {
                     @Override public void run() {
                         AppLog.i("PICKER", "媒體庫查詢到 " + found.size() + " 部影片");
+                        loadError = error;
                         all.clear();
                         all.addAll(found);
                         refresh();
@@ -326,7 +375,8 @@ public class VideoPickerActivity extends Activity {
         });
         paintSortChips();
         count.setText(shown.size() + " 部影片");
-        empty.setText(all.isEmpty() ? "找不到影片" : "沒有符合的影片");
+        empty.setText(!all.isEmpty() ? "沒有符合的影片" : loadError == null ? "找不到影片"
+                : "讀取影片失敗：" + loadError + "\n（主畫面「設定」可複製日誌）");
         empty.setVisibility(shown.isEmpty() ? View.VISIBLE : View.GONE);
         adapter.notifyDataSetChanged();
     }
@@ -408,6 +458,9 @@ public class VideoPickerActivity extends Activity {
         try {
             pool.execute(new Runnable() {
                 @Override public void run() {
+                    // 快速捲動時，這一列可能已經換成別的影片，就不必再解碼
+                    Object now = img.getTag();
+                    if (!(now instanceof Long) || (Long) now != it.id) return;
                     Bitmap bm = null;
                     try {
                         bm = MediaStore.Video.Thumbnails.getThumbnail(getContentResolver(), it.id,
