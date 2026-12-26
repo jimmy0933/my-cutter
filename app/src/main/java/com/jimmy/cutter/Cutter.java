@@ -31,16 +31,19 @@ public final class Cutter {
         Cancelled() { super("已取消"); }
     }
 
-    private static final long FRAME_GAP_US = 33_333L;
+    /** 音訊一筆的長度，取得兩筆以上後會改用實際間隔。 */
+    private static final long DEFAULT_AUDIO_US = 23_000L;
+    /** 等待影片確定結尾時，音訊最多往後暫存多久。 */
+    private static final long MAX_AUDIO_TAIL_US = 2_000_000L;
     /** 終點之後最多往後找幾幀，看有沒有顯示時間仍在終點之前的 B-frame。 */
     private static final int MAX_TAIL = 16;
 
     private Cutter() {}
 
-    /** 終點之後先暫存、還沒決定要不要寫入的影片 sample。 */
+    /** 終點附近先暫存、還沒決定要不要寫入的 sample。 */
     private static final class Held {
         ByteBuffer data;
-        int size, flags;
+        int track, size, flags;
         long time;
     }
 
@@ -64,7 +67,7 @@ public final class Cutter {
         try (ParcelFileDescriptor pfd = ctx.getContentResolver().openFileDescriptor(src, "r")) {
             if (pfd == null) throw new IllegalStateException("無法開啟檔案");
             ex.setDataSource(pfd.getFileDescriptor());
-            Session s = new Session(ex, mux, cb);
+            Session s = new Session(ex, mux, cb, info.frameUs);
             s.addTracks(audioKeep);
             if (info.rotation != 0) mux.setOrientationHint(info.rotation);
             mux.start();
@@ -95,6 +98,9 @@ public final class Cutter {
         final int n;
         final int[] map;
         final long[] lastOut;
+        /** 每軌一筆 sample 的長度。 */
+        final long[] sampleUs;
+        final long frameUs;
         final MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
         int videoTrack = -1, bufSize = 8 << 20;
         long written;
@@ -105,15 +111,18 @@ public final class Cutter {
         int[] cnt;
         long[] lastRel;
 
-        Session(MediaExtractor ex, MediaMuxer mux, Progress cb) {
+        Session(MediaExtractor ex, MediaMuxer mux, Progress cb, long frameUs) {
             this.ex = ex;
             this.mux = mux;
             this.cb = cb;
+            this.frameUs = frameUs;
             n = ex.getTrackCount();
             map = new int[n];
             Arrays.fill(map, -1);
             lastOut = new long[n];
             Arrays.fill(lastOut, Long.MIN_VALUE);
+            sampleUs = new long[n];
+            Arrays.fill(sampleUs, DEFAULT_AUDIO_US);
         }
 
         void addTracks(Set<Integer> audioKeep) {
@@ -125,6 +134,11 @@ public final class Cutter {
                 else if (mime.startsWith("audio/") && audioKeep.contains(i)) { take = true; }
                 if (!take) continue;
                 map[i] = mux.addTrack(f);
+                if (i == videoTrack) {
+                    sampleUs[i] = frameUs;
+                } else if (f.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                    sampleUs[i] = 1024 * 1_000_000L / Math.max(1, f.getInteger(MediaFormat.KEY_SAMPLE_RATE));
+                }
                 AppLog.i("CUT", "  加入軌道 src=" + i + " -> mux=" + map[i] + " " + f);
                 if (f.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
                     bufSize = Math.max(bufSize, f.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE));
@@ -144,16 +158,16 @@ public final class Cutter {
                 lastRel = new long[n];
                 copySegment(seg[1], buf, doneUs, total);
 
-                // 下一段的起點 = 本段所有軌道中最晚的一筆 + 一格，才不會讓任一軌的時間戳倒退
-                long maxRel = 0;
+                // 下一段接在本段最晚結束的那一軌之後：不重疊，也不多留空白
+                long segLen = 0;
                 StringBuilder sb = new StringBuilder();
                 for (int k = 0; k < n; k++) {
                     if (map[k] < 0) continue;
-                    maxRel = Math.max(maxRel, lastRel[k]);
+                    if (cnt[k] > 0) segLen = Math.max(segLen, lastRel[k] + sampleUs[k]);
                     sb.append(" 軌").append(k).append(":").append(cnt[k]).append("筆/last=").append(lastRel[k]);
                 }
                 AppLog.i("CUT", "  片段" + segNo + "完成" + sb + " offset=" + offset);
-                offset += maxRel + FRAME_GAP_US;
+                offset += segLen;
                 doneUs += Math.max(1, seg[1] - seg[0]);
             }
         }
@@ -162,41 +176,75 @@ public final class Cutter {
             int remaining = 0;
             for (int i = 0; i < n; i++) if (map[i] >= 0) { ex.selectTrack(i); remaining++; }
             ex.seekTo(segStart, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
-            List<Held> held = new ArrayList<>();
+            List<Held> held = new ArrayList<>(), heldAudio = new ArrayList<>();
+            boolean videoDone = false;
+            long audioLimit = end + 1; // 影片確定結尾後，會延長到最後一幀結束
+            long[] prev = new long[n];
+            Arrays.fill(prev, -1);
             while (remaining > 0) {
                 if (cb.isCancelled()) throw new Cancelled();
                 int ti = ex.getSampleTrackIndex();
                 if (ti < 0) break;
                 long t = ex.getSampleTime();
-                boolean isVideo = ti == videoTrack;
                 boolean sync = (ex.getSampleFlags() & MediaExtractor.SAMPLE_FLAG_SYNC) != 0;
                 if (t < segStart) { ex.advance(); continue; }
-                if (t > end) {
+
+                if (ti != videoTrack) {
+                    long gap = t - prev[ti];
+                    if (prev[ti] >= 0 && gap > 0 && gap < 200_000L) sampleUs[ti] = gap;
+                    prev[ti] = t;
+                    if (!fits(ti, t, audioLimit)) {
+                        // 影片可能因 B-frame 比終點多幾幀，先留著聲音，等影片結尾確定後補齊
+                        if (!videoDone && t <= end + MAX_AUDIO_TAIL_US) {
+                            heldAudio.add(hold(ti, t, buf));
+                            ex.advance();
+                        } else {
+                            remaining--;
+                            ex.unselectTrack(ti); // 已結束的軌不必再讀
+                        }
+                        continue;
+                    }
+                } else if (t > end) {
                     // 影片是解碼順序：終點之後的參考幀後面，可能還有要顯示在終點之前的 B-frame，
                     // 所以先留著，等確認有人需要它才寫入。遇到下一個關鍵幀就不再往後找。
-                    if (isVideo && !sync && held.size() < MAX_TAIL) {
-                        held.add(hold(t, buf));
+                    if (!sync && held.size() < MAX_TAIL) {
+                        held.add(hold(ti, t, buf));
                         ex.advance();
                     } else {
                         remaining--;
-                        ex.unselectTrack(ti); // 已結束的軌不必再讀
+                        ex.unselectTrack(ti);
+                        videoDone = true;
+                        audioLimit = Math.max(audioLimit, segStart + lastRel[ti] + frameUs);
+                        flushAudio(heldAudio, audioLimit);
                     }
                     continue;
-                }
-                if (isVideo && !held.isEmpty()) {
+                } else if (!held.isEmpty()) {
                     for (Held h : held) write(ti, h.data, h.size, h.time, h.flags);
                     held.clear();
                 }
                 int size = ex.readSampleData(buf, 0);
                 if (size < 0) break;
                 write(ti, buf, size, t, sync ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
-                if (isVideo) cb.onProgress(Math.min(1f, (doneUs + (t - segStart)) / (float) total));
+                if (ti == videoTrack) cb.onProgress(Math.min(1f, (doneUs + (t - segStart)) / (float) total));
                 ex.advance();
+            }
+            if (!videoDone) { // 讀到檔尾
+                flushAudio(heldAudio, Math.max(audioLimit, segStart + lastRel[videoTrack] + frameUs));
             }
         }
 
-        private Held hold(long t, ByteBuffer buf) {
+        /** 這筆聲音是否有一半以上落在 limit 之前。 */
+        private boolean fits(int ti, long t, long limit) { return t + sampleUs[ti] / 2 <= limit; }
+
+        private void flushAudio(List<Held> list, long limit) {
+            for (Held h : list) if (fits(h.track, h.time, limit)) write(h.track, h.data, h.size, h.time, h.flags);
+            list.clear();
+        }
+
+        private Held hold(int ti, long t, ByteBuffer buf) {
             Held h = new Held();
+            h.track = ti;
+            h.flags = ti == videoTrack ? 0 : MediaCodec.BUFFER_FLAG_KEY_FRAME;
             h.size = Math.max(0, ex.readSampleData(buf, 0));
             h.data = ByteBuffer.wrap(Arrays.copyOf(buf.array(), h.size));
             h.time = t;
