@@ -3,6 +3,7 @@ name: Build APK
 on:
   push:
     branches: ["**"]
+    paths-ignore: ["**.md"] # 只改說明文件時不發新版
   workflow_dispatch:
 
 permissions:
@@ -25,6 +26,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y aapt apksigner zipalign libandroid-23-java android-sdk-build-tools dalvik-exchange
+
+      - name: Test
+        run: ./test.sh
 
       - name: Prepare signing key
         env:
@@ -61,14 +65,13 @@ jobs:
           target_commitish: ${{ github.sha }}
           files: dist/*.apk
 
-      - name: Delete older releases and tags (keep only this one)
+      - name: Delete older releases and tags (keep the newest 3)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          keep="v${VERSION_NAME}"
-          gh release list --limit 200 --json tagName --jq '.[].tagName' | while read -r tag; do
-            if [ "$tag" != "$keep" ]; then
-              echo "Deleting release $tag"
-              gh release delete "$tag" --cleanup-tag --yes || true
-            fi
-          done
+          gh release list --limit 200 --json tagName --jq '.[].tagName' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -rV | tail -n +4 \
+            | while read -r tag; do
+                echo "Deleting release $tag"
+                gh release delete "$tag" --cleanup-tag --yes || true
+              done

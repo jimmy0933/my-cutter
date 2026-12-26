@@ -23,6 +23,8 @@ public class TimelineView extends View {
     /** 這次觸控已變成雙指操作，手指全部離開前不再跳轉。 */
     private boolean pinching;
     private boolean dragging;
+    /** 播放頭離開畫面時是否自動跟上；使用者把它移出畫面後暫停跟隨，直到播放頭再次出現或跳轉。 */
+    private boolean follow = true;
     private float lastFocusX, touchX;
     private long positionUs;
     private long selStart, selEnd;
@@ -71,7 +73,19 @@ public class TimelineView extends View {
         long us = ms * 1000L;
         if (us == positionUs) return; // 位置沒變就不捲動，才不會打斷使用者平移
         positionUs = us;
-        if (!dragging && !pinching) win.reveal(us);
+        if (visible(us)) {
+            if (!pinching) follow = true;
+        } else if (follow && !dragging && !pinching) {
+            win.reveal(us);
+        }
+        invalidate();
+    }
+
+    /** 使用者主動跳轉：一定要讓播放頭出現在畫面內。 */
+    public void jumpToMs(int ms) {
+        positionUs = ms * 1000L;
+        follow = true;
+        if (!dragging && !pinching) win.reveal(positionUs);
         invalidate();
     }
 
@@ -211,6 +225,7 @@ public class TimelineView extends View {
                 // fall through
             case MotionEvent.ACTION_CANCEL: // 被系統手勢打斷：停在最後位置並結束拖曳
                 endDrag();
+                if (pinching) follow = visible(positionUs);
                 pinching = false;
                 invalidate();
                 break;

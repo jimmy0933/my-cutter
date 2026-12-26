@@ -18,6 +18,8 @@ import java.util.Locale;
 public final class AppLog {
     private static final String TAG = "MyCutter";
     private static final long MAX_BYTES = 240 * 1024, KEEP_BYTES = 120 * 1024;
+    private static final java.util.regex.Pattern ENTRY =
+            java.util.regex.Pattern.compile("^\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d{3} ");
     private static final Object LOCK = new Object();
     private static File file;
 
@@ -86,12 +88,23 @@ public final class AppLog {
     public static String read() { return readAll(); }
 
     /** 最新的在最上面，並限制長度，用於畫面顯示。 */
-    public static String readNewestFirst(int maxChars) {
-        String[] lines = readAll().split("\n");
-        StringBuilder sb = new StringBuilder();
-        for (int i = lines.length - 1; i >= 0 && sb.length() < maxChars; i--) {
-            if (!lines[i].isEmpty()) sb.append(lines[i]).append('\n');
+    public static String readNewestFirst(int maxChars) { return newestFirst(readAll(), maxChars); }
+
+    /** 以一筆記錄為單位反轉；一筆可能有多行（例如錯誤堆疊），行序維持不變。 */
+    static String newestFirst(String all, int maxChars) {
+        java.util.List<String> entries = new java.util.ArrayList<>();
+        StringBuilder cur = new StringBuilder();
+        for (String line : all.split("\n")) {
+            if (line.isEmpty()) continue;
+            if (ENTRY.matcher(line).find() && cur.length() > 0) {
+                entries.add(cur.toString());
+                cur.setLength(0);
+            }
+            cur.append(line).append('\n');
         }
+        entries.add(cur.toString());
+        StringBuilder sb = new StringBuilder();
+        for (int i = entries.size() - 1; i >= 0 && sb.length() < maxChars; i--) sb.append(entries.get(i));
         return sb.toString();
     }
 

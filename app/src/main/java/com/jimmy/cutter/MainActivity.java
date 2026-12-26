@@ -362,7 +362,10 @@ public class MainActivity extends Activity implements View.OnClickListener {
             @Override public void onCompletion(MediaPlayer mp) {
                 if (info != null) curUs = info.lastFrameUs;
                 if (preview == null) return;
-                if (previewSeeking) video.start(); // 上一段的「播完」晚到，已經跳到下一段了
+                long[] s = preview.get(previewIdx);
+                long played = android.os.SystemClock.uptimeMillis() - previewSeekAt;
+                // 才剛跳到這一段就收到「播完」，是上一段晚到的通知；片尾的極短片段則是真的播完了
+                if (previewSeeking && played < (s[1] - s[0]) / 1000) video.start();
                 else nextPreview();
             }
         });
@@ -979,7 +982,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
      */
     private void seekTo(long us) {
         curUs = Math.max(0, info != null ? Math.min(us, info.lastFrameUs) : us);
-        timeline.setPositionMs((int) (curUs / 1000));
+        timeline.jumpToMs((int) (curUs / 1000));
         updateTime(curUs / 1000);
         if (mediaPlayer != null && Build.VERSION.SDK_INT >= 26) {
             try { // API 26 的方法，編譯用的 android.jar 沒有，改用反射

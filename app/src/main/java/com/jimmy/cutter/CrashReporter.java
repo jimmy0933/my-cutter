@@ -14,7 +14,13 @@ final class CrashReporter {
 
     private CrashReporter() {}
 
-    static void install(final Context ctx) {
+    private static boolean installed;
+
+    /** 整個程序只裝一次；畫面重建時重複安裝會讓同一次閃退記錄好幾筆。 */
+    static void install(Context c) {
+        if (installed) return;
+        installed = true;
+        final Context ctx = c.getApplicationContext();
         final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
         Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
             @Override public void uncaughtException(Thread t, Throwable e) {

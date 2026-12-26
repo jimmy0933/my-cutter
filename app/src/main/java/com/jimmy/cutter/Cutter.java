@@ -91,7 +91,8 @@ public final class Cutter {
         AppLog.i("CUT", "寫入完成 耗時=" + (System.currentTimeMillis() - t0) + "ms");
     }
 
-    private static final class Session {
+    /** 一次匯出的狀態（非 private 以便測試）。 */
+    static final class Session {
         final MediaExtractor ex;
         final MediaMuxer mux;
         final Progress cb;

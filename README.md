@@ -24,8 +24,11 @@
 ## 建置
 推上 GitHub 會自動跑 Actions：版號為 `1.0.<run 編號>`，產出 `my-cutter-v<版號>.apk`，並建立同名 tag 的 Release（`v<版號>`），可在 Releases 頁面下載。沒有設定簽章 secrets（`KEYSTORE_BASE64` 等）時建置會直接失敗。
 
-本機建置：
+CI 會先跑測試，通過才發佈；Releases 保留最近 3 個版本，只改 `.md` 不會發新版。
+
+本機測試與建置：
 ```
+./test.sh         # 在 JVM 上測試剪輯核心，不需要手機
 ./build.sh        # 產出 dist/my-cutter-v<版號>.apk（簽章用本機 debug keystore）
 ```
 需要 JDK 8+ 與 aapt、dx、apksigner、zipalign、API 23 android.jar
