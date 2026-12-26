@@ -140,8 +140,9 @@ public class ExportService extends Service {
             long free = freeBytes(), need = estimate(job);
             AppLog.i("EXPORT", "服務開始 片段數=" + job.segments.size() + " 音軌=" + job.audio
                     + " 預估=" + need + " 剩餘空間=" + free);
-            if (free >= 0 && free < need) {
-                throw new IllegalStateException("空間不足，約需要 " + MainActivity.size(need)
+            // 預估是依時長比例粗算，可能偏高，所以只在明顯不足時才擋；真的寫滿時會另外報錯
+            if (free >= 0 && free < need / 2) {
+                throw new IllegalStateException("空間不足，預估約需要 " + MainActivity.size(need)
                         + "，只剩 " + MainActivity.size(free));
             }
             boolean webm = job.info.outWebm;
@@ -189,8 +190,10 @@ public class ExportService extends Service {
             msg = "已取消匯出";
             result = CANCELLED;
         } catch (Throwable e) {
-            AppLog.e("EXPORT", "匯出失敗 剩餘空間=" + freeBytes(), e);
-            msg = "匯出失敗：" + (e.getMessage() != null ? e.getMessage() : e.toString())
+            long left = freeBytes();
+            AppLog.e("EXPORT", "匯出失敗 剩餘空間=" + left, e);
+            msg = "匯出失敗：" + (out != null && left >= 0 && left < LOW_SPACE ? "儲存空間已滿。" : "")
+                    + (e.getMessage() != null ? e.getMessage() : e.toString())
                     + "\n（到右上角「設定」可複製日誌）";
         } finally {
             if (result != DONE && out != null) deleteOutput(this, out);
@@ -199,6 +202,7 @@ public class ExportService extends Service {
         finish(result, msg);
     }
 
+    private static final long LOW_SPACE = 64L << 20;
     private static final int DONE = 0, FAILED = 1, CANCELLED = 2;
 
     private void finish(final int result, final String msg) {

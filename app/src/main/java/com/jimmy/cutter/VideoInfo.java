@@ -32,6 +32,8 @@ public class VideoInfo {
     public boolean outWebm;
     /** 一幀的大約長度，用於逐幀移動與「終點含目前這一幀」。 */
     public long frameUs = 33_333L;
+    /** 影片軌最後一幀的時間；再往後定位播放器就沒有畫面可顯示。 */
+    public long lastFrameUs;
     /** 影片軌的關鍵幀（sync sample）時間，單位微秒，遞增。 */
     public long[] keyframes = new long[0];
 
@@ -95,6 +97,16 @@ public class VideoInfo {
 
                 ex.selectTrack(video);
                 info.scanKeyframes(ex);
+                if (info.durationUs <= 0) { // metadata 沒有長度，改用軌道資訊或最後一幀
+                    for (int i = 0; i < ex.getTrackCount(); i++) {
+                        MediaFormat f = ex.getTrackFormat(i);
+                        if (f.containsKey(MediaFormat.KEY_DURATION)) {
+                            info.durationUs = Math.max(info.durationUs, f.getLong(MediaFormat.KEY_DURATION));
+                        }
+                    }
+                    info.durationUs = Math.max(info.durationUs, info.lastFrameUs + info.frameUs);
+                    AppLog.i("LOAD", "metadata 沒有影片長度，改用 " + info.durationUs + "us");
+                }
             } finally {
                 ex.release();
             }
@@ -152,6 +164,7 @@ public class VideoInfo {
             long t = ex.getSampleTime();
             if (t < 0) { more = false; break; }
             times.add(t);
+            lastFrameUs = Math.max(lastFrameUs, t);
             if (isSync(ex)) head.add(t);
             more = ex.advance();
         }
@@ -170,7 +183,9 @@ public class VideoInfo {
             kf = new ArrayList<>();
             ex.seekTo(0, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
             do {
-                if (isSync(ex)) kf.add(ex.getSampleTime());
+                long t = ex.getSampleTime();
+                lastFrameUs = Math.max(lastFrameUs, t);
+                if (isSync(ex)) kf.add(t);
             } while (ex.advance());
         }
         keyframes = new long[kf.size()];
@@ -188,7 +203,7 @@ public class VideoInfo {
      * 用 seek 一路跳到下一個關鍵幀，不必讀完整條影片軌。
      * 會用逐筆讀過的開頭（head）與最後一段核對；只要對不上就回傳 null，由呼叫端改用完整掃描。
      */
-    private static List<Long> jumpScan(MediaExtractor ex, List<Long> head) {
+    private List<Long> jumpScan(MediaExtractor ex, List<Long> head) {
         // 關鍵幀很密（例如全 I-frame）時跳躍沒有好處
         if (head.isEmpty() || head.size() > PROBE_SAMPLES / 4) return null;
         List<Long> kf = new ArrayList<>();
@@ -212,7 +227,11 @@ public class VideoInfo {
         // 從最後一個關鍵幀讀到檔尾，確認後面真的沒有了
         ex.seekTo(t, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
         if (ex.getSampleTime() != t) return null;
-        while (ex.advance()) if (isSync(ex)) return null;
+        lastFrameUs = Math.max(lastFrameUs, t);
+        while (ex.advance()) {
+            if (isSync(ex)) return null;
+            lastFrameUs = Math.max(lastFrameUs, ex.getSampleTime());
+        }
         return kf;
     }
 

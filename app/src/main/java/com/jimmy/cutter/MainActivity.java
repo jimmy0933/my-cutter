@@ -39,7 +39,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
     private static final int REQ_PICK = 1;
     private static final int A_PICK = 1, A_PLAY = 2, A_PREV = 3, A_NEXT = 4, A_START = 5,
             A_END = 6, A_ADD = 7, A_EXPORT = 8, A_STEP_BACK = 9, A_STEP_FWD = 10, A_LIBRARY = 11, A_SEGS = 12, A_SETTINGS = 13,
-            A_CANCEL = 14;
+            A_CANCEL = 14, A_BACK_10 = 15, A_BACK_1 = 16, A_FWD_1 = 17, A_FWD_10 = 18;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final List<long[]> segments = new ArrayList<>();
@@ -56,6 +56,8 @@ public class MainActivity extends Activity implements View.OnClickListener {
     private int loadSeq;
     /** 正在修改的片段索引，-1 = 沒有。 */
     private int editing = -1;
+    /** 目前影片分析失敗的原因，null = 沒有失敗。 */
+    private String loadError;
     /** 系統重建畫面後要還原的編輯狀態，分析完成後套用。 */
     private Bundle restore;
 
@@ -118,7 +120,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
         else if (Intent.ACTION_VIEW.equals(i.getAction())) u = i.getData();
         if (u == null) return;
         AppLog.i("LOAD", "由其他 app 開啟 " + u);
-        if ("content".equals(u.getScheme())) load(u);
+        if ("content".equals(u.getScheme())) requestLoad(u);
         else toast("無法開啟這種來源的影片");
     }
 
@@ -130,6 +132,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
                 o.putLongArray("segments", restore.getLongArray("segments"));
                 o.putLongArray("position", restore.getLongArray("position"));
                 o.putBooleanArray("audio", restore.getBooleanArray("audio"));
+                o.putInt("editing", restore.getInt("editing", -1));
             }
             o.putParcelable("uri", uri);
             return;
@@ -145,6 +148,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
         o.putLongArray("segments", flat);
         o.putLongArray("position", new long[]{selStartUs, selEndUs, curUs});
         o.putBooleanArray("audio", audio);
+        o.putInt("editing", editing);
     }
 
     private void applyRestore() {
@@ -156,6 +160,8 @@ public class MainActivity extends Activity implements View.OnClickListener {
         if (flat != null) {
             for (int i = 0; i + 1 < flat.length; i += 2) segments.add(new long[]{flat[i], flat[i + 1]});
         }
+        int e = b.getInt("editing", -1);
+        editing = e < segments.size() ? e : -1;
         if (pos != null) {
             selStartUs = pos[0];
             selEndUs = pos[1];
@@ -282,6 +288,10 @@ public class MainActivity extends Activity implements View.OnClickListener {
             case A_NEXT: jumpKeyframe(true); break;
             case A_STEP_BACK: stepFrame(false); break;
             case A_STEP_FWD: stepFrame(true); break;
+            case A_BACK_10: skip(-10_000_000L); break;
+            case A_BACK_1: skip(-1_000_000L); break;
+            case A_FWD_1: skip(1_000_000L); break;
+            case A_FWD_10: skip(10_000_000L); break;
             case A_CANCEL: ExportService.cancel(); status.setText("取消中…"); break;
             case A_START: setStart(); break;
             case A_END: setEnd(); break;
@@ -343,7 +353,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
         });
         video.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
             @Override public void onCompletion(MediaPlayer mp) {
-                if (info != null) curUs = info.durationUs;
+                if (info != null) curUs = info.lastFrameUs;
             }
         });
         video.setOnErrorListener(new MediaPlayer.OnErrorListener() {
@@ -387,6 +397,13 @@ public class MainActivity extends Activity implements View.OnClickListener {
         btnBackL.setContentDescription("前一幀");
         btnFwdL = button("+1", A_STEP_FWD, 1);
         btnFwdL.setContentDescription("後一幀");
+        // 橫向放不下秒數按鈕，改成長按 −1／+1 跳 1 秒
+        btnBackL.setOnLongClickListener(new View.OnLongClickListener() {
+            @Override public boolean onLongClick(View v) { skip(-1_000_000L); return true; }
+        });
+        btnFwdL.setOnLongClickListener(new View.OnLongClickListener() {
+            @Override public boolean onLongClick(View v) { skip(1_000_000L); return true; }
+        });
         btnAddL = button("＋ 片段", A_ADD, 0);
         btnSegsL = button("片段/匯出", A_SEGS, 1);
 
@@ -409,12 +426,19 @@ public class MainActivity extends Activity implements View.OnClickListener {
         addWeighted(r2b, button("−1 幀", A_STEP_BACK, 1));
         addWeighted(r2b, button("+1 幀", A_STEP_FWD, 1));
         sel.addView(r2b);
+        LinearLayout r2c = row();
+        r2c.setPadding(0, dp(8), 0, 0);
+        addWeighted(r2c, button("−10 秒", A_BACK_10, 1));
+        addWeighted(r2c, button("−1 秒", A_BACK_1, 1));
+        addWeighted(r2c, button("+1 秒", A_FWD_1, 1));
+        addWeighted(r2c, button("+10 秒", A_FWD_10, 1));
+        sel.addView(r2c);
         LinearLayout r3 = row();
         r3.setPadding(0, dp(8), 0, 0);
         btnAdd = button("＋ 加入片段", A_ADD, 0);
         addWeighted(r3, btnAdd);
         sel.addView(r3);
-        sel.addView(text("起點自動對齊關鍵幀；終點可在任意幀，包含畫面上這一幀。", 11, MUTED, false));
+        sel.addView(text("起點自動對齊關鍵幀；終點可在任意幀，包含畫面上這一幀。\n時間軸可用雙指放大、左右平移。", 11, MUTED, false));
 
         // 片段列表
         segCard = card();
@@ -814,12 +838,29 @@ public class MainActivity extends Activity implements View.OnClickListener {
     @Override protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
         if (req == REQ_PICK && res == RESULT_OK && data != null && data.getData() != null) {
-            load(data.getData());
+            requestLoad(data.getData());
         }
+    }
+
+    /** 使用者選了影片；已有片段時先確認，避免誤選就把剪好的片段清空。 */
+    private void requestLoad(final Uri u) {
+        if (u.equals(uri) && info != null) return; // 選了同一支，保留目前的編輯
+        long[] waiting = restore == null ? null : restore.getLongArray("segments");
+        int n = Math.max(segments.size(), waiting == null ? 0 : waiting.length / 2);
+        if (n == 0) { load(u); return; }
+        new android.app.AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle("要換影片嗎？")
+                .setMessage("目前的 " + n + " 個片段會清空。")
+                .setPositiveButton("換影片", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int which) { load(u); }
+                })
+                .setNegativeButton("保留目前的", null)
+                .show();
     }
 
     private void load(final Uri u) {
         uri = u;
+        loadError = null;
         info = null;
         AppLog.i("LOAD", "載入 " + u);
         restore = null;
@@ -871,12 +912,23 @@ public class MainActivity extends Activity implements View.OnClickListener {
                     AppLog.e("LOAD", "分析失敗", e);
                     ui.post(new Runnable() {
                         @Override public void run() {
-                            if (seq == loadSeq) status.setText("分析失敗：" + e.getMessage());
+                            if (seq != loadSeq) return;
+                            loadError = "分析失敗：" + (e.getMessage() != null ? e.getMessage() : e.toString());
+                            status.setText(loadError);
+                            // 橫向沒有顯示狀態文字，所以也用提示告知
+                            Toast.makeText(MainActivity.this, loadError, Toast.LENGTH_LONG).show();
                         }
                     });
                 }
             }
         }).start();
+    }
+
+    /** 影片是否已可編輯；還不行時告訴使用者原因。 */
+    private boolean ready() {
+        if (info != null) return true;
+        toast(uri == null ? "請先選擇影片" : loadError != null ? loadError : "還在分析影片，請稍候");
+        return false;
     }
 
     /** 目前位置（微秒）。 */
@@ -895,7 +947,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
      * 較舊版本只能停在前一個關鍵幀。
      */
     private void seekTo(long us) {
-        curUs = Math.max(0, info != null ? Math.min(us, info.durationUs) : us);
+        curUs = Math.max(0, info != null ? Math.min(us, info.lastFrameUs) : us);
         timeline.setPositionMs((int) (curUs / 1000));
         updateTime(curUs / 1000);
         if (mediaPlayer != null && Build.VERSION.SDK_INT >= 26) {
@@ -912,7 +964,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
     }
 
     private void togglePlay() {
-        if (info == null) return;
+        if (!ready()) return;
         if (video.isPlaying()) {
             posUs();
             video.pause();
@@ -927,7 +979,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
     private long frameEndUs() { return posUs() + info.frameUs - 1; }
 
     private void jumpKeyframe(boolean next) {
-        if (info == null) return;
+        if (!ready()) return;
         long target = next ? info.nextKeyframe(frameEndUs()) : info.prevKeyframe(posUs() - 1000);
         if (target < 0) { toast(next ? "已是最後一個關鍵幀" : "已是第一個關鍵幀"); return; }
         video.pause();
@@ -935,29 +987,38 @@ public class MainActivity extends Activity implements View.OnClickListener {
     }
 
     private void stepFrame(boolean next) {
-        if (info == null) return;
+        if (!ready()) return;
         long target = posUs() + (next ? info.frameUs : -info.frameUs);
         video.pause();
         seekTo(target);
     }
 
+    private void skip(long us) {
+        if (!ready()) return;
+        boolean playing = video.isPlaying();
+        seekTo(posUs() + us);
+        if (playing) video.start();
+    }
+
     private void setStart() {
-        if (info == null) return;
+        if (!ready()) return;
         selStartUs = info.snapBack(frameEndUs());
         if (selEndUs <= selStartUs) selEndUs = info.durationUs;
         updateSel();
     }
 
     private void setEnd() {
-        if (info == null) return;
-        long end = Math.min(info.durationUs, frameEndUs());
+        if (!ready()) return;
+        // 停在最後一幀時取到片尾，保留比影片稍長的聲音
+        long end = posUs() / 1000 >= info.lastFrameUs / 1000 ? info.durationUs
+                : Math.min(info.durationUs, frameEndUs());
         if (posUs() <= selStartUs) { toast("終點必須在起點之後"); return; }
         selEndUs = end;
         updateSel();
     }
 
     private void addSegment() {
-        if (info == null) return;
+        if (!ready()) return;
         if (selEndUs <= selStartUs) { toast("終點必須在起點之後"); return; }
         int overlap = -1;
         for (int i = 0; i < segments.size(); i++) {
