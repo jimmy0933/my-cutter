@@ -49,6 +49,8 @@ public class ExportService extends Service {
         public VideoInfo info;
         public List<long[]> segments;
         public Set<Integer> audio;
+        /** 開始匯出時的草稿內容。 */
+        public String draft;
     }
 
     private static final String CHANNEL = "export", CHANNEL_RESULT = "result";
@@ -198,6 +200,7 @@ public class ExportService extends Service {
                     job.info.sizeBytes > 0 ? (int) (100 - outBytes * 100.0 / job.info.sizeBytes) : 0);
             AppLog.i("EXPORT", msg);
             result = DONE;
+            Drafts.exported(this, job.uri, job.draft);
         } catch (Cutter.Cancelled e) {
             AppLog.i("EXPORT", "使用者取消匯出");
             msg = "已取消匯出";

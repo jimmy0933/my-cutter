@@ -104,9 +104,112 @@ public class MainActivity extends Activity implements View.OnClickListener {
             Uri u = b.getParcelable("uri");
             load(u);
             restore = b;
-        } else if (b == null) {
-            openShared(getIntent());
+        } else if (b != null || !openShared(getIntent())) {
+            offerLatestDraft();
         }
+    }
+
+    // ---------------------------------------------------------------- 草稿
+
+    /** 有片段時存成草稿；片段全刪掉就不留。每次編輯都會呼叫，所以 app 隨時被關掉都不會遺失。 */
+    private void saveDraft() {
+        if (info == null || uri == null) return;
+        if (segments.isEmpty()) { Drafts.remove(this, uri); return; }
+        Draft d = new Draft();
+        d.uri = uri.toString();
+        d.name = info.displayName;
+        d.sizeBytes = info.sizeBytes;
+        d.savedAt = System.currentTimeMillis();
+        d.selStart = selStartUs;
+        d.selEnd = selEndUs;
+        d.position = curUs;
+        d.editing = editing;
+        d.segments = segments;
+        d.audio = audioState();
+        Drafts.save(this, d);
+    }
+
+    private boolean[] audioState() {
+        boolean[] a = new boolean[audioChecks.size()];
+        for (int i = 0; i < a.length; i++) a[i] = audioChecks.get(i).isChecked();
+        return a;
+    }
+
+    private static Bundle toBundle(Draft d) {
+        long[] flat = new long[d.segments.size() * 2];
+        for (int i = 0; i < d.segments.size(); i++) {
+            flat[2 * i] = d.segments.get(i)[0];
+            flat[2 * i + 1] = d.segments.get(i)[1];
+        }
+        Bundle b = new Bundle();
+        b.putLongArray("segments", flat);
+        b.putLongArray("position", new long[]{d.selStart, d.selEnd, d.position});
+        b.putBooleanArray("audio", d.audio);
+        b.putInt("editing", d.editing);
+        b.putLong("size", d.sizeBytes);
+        return b;
+    }
+
+    private static String describe(Draft d) {
+        return d.name + "\n" + d.segments.size() + " 個片段，"
+                + new java.text.SimpleDateFormat("M/d HH:mm", Locale.US).format(new java.util.Date(d.savedAt)) + " 儲存";
+    }
+
+    private android.app.AlertDialog.Builder alert(String title, String message) {
+        return new android.app.AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle(title).setMessage(message);
+    }
+
+    /** 開啟 app 時，詢問是否接續上次沒匯出的剪輯。 */
+    private void offerLatestDraft() {
+        final Draft d = Drafts.latest(this);
+        if (d == null) return;
+        final Uri u = Uri.parse(d.uri);
+        try (android.os.ParcelFileDescriptor f = getContentResolver().openFileDescriptor(u, "r")) {
+            if (f == null) return;
+        } catch (Exception e) { // 影片已刪除，或沒有讀取權限
+            AppLog.i("DRAFT", "草稿的影片無法開啟 " + u + " " + e);
+            return;
+        }
+        alert("繼續上次的剪輯？", describe(d))
+                .setPositiveButton("繼續", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface x, int which) {
+                        load(u);
+                        restore = toBundle(d);
+                    }
+                })
+                .setNegativeButton("先不要", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface x, int which) {
+                        Drafts.stopOffering(MainActivity.this, u);
+                        toast("草稿仍保留，再選這支影片即可還原");
+                    }
+                })
+                .show();
+    }
+
+    /** 選到有草稿的影片時，詢問要還原還是重新開始。 */
+    private void offerDraftFor(final Uri u, final int seq) {
+        final Draft d = Drafts.get(this, u);
+        if (d == null) return;
+        if (d.sizeBytes != info.sizeBytes) { // 同一個編號已經是別的影片
+            Drafts.remove(this, u);
+            return;
+        }
+        alert("這支影片有草稿", describe(d))
+                .setPositiveButton("還原", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface x, int which) {
+                        if (seq != loadSeq) return;
+                        restore = toBundle(d);
+                        applyRestore();
+                    }
+                })
+                .setNegativeButton("重新開始", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface x, int which) {
+                        Drafts.remove(MainActivity.this, u);
+                    }
+                })
+                .setCancelable(false)
+                .show();
     }
 
     @Override protected void onNewIntent(Intent i) {
@@ -114,16 +217,17 @@ public class MainActivity extends Activity implements View.OnClickListener {
         openShared(i);
     }
 
-    /** 從其他 app「分享」或「開啟方式」帶進來的影片。 */
-    private void openShared(Intent i) {
-        if (i == null) return;
+    /** 從其他 app「分享」或「開啟方式」帶進來的影片；回傳是否有帶影片。 */
+    private boolean openShared(Intent i) {
+        if (i == null) return false;
         Uri u = null;
         if (Intent.ACTION_SEND.equals(i.getAction())) u = i.getParcelableExtra(Intent.EXTRA_STREAM);
         else if (Intent.ACTION_VIEW.equals(i.getAction())) u = i.getData();
-        if (u == null) return;
+        if (u == null) return false;
         AppLog.i("LOAD", "由其他 app 開啟 " + u);
         if ("content".equals(u.getScheme())) requestLoad(u);
         else toast("無法開啟這種來源的影片");
+        return true;
     }
 
     @Override protected void onSaveInstanceState(Bundle o) {
@@ -135,6 +239,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
                 o.putLongArray("position", restore.getLongArray("position"));
                 o.putBooleanArray("audio", restore.getBooleanArray("audio"));
                 o.putInt("editing", restore.getInt("editing", -1));
+                o.putLong("size", restore.getLong("size", 0));
             }
             o.putParcelable("uri", uri);
             return;
@@ -144,12 +249,10 @@ public class MainActivity extends Activity implements View.OnClickListener {
             flat[2 * i] = segments.get(i)[0];
             flat[2 * i + 1] = segments.get(i)[1];
         }
-        boolean[] audio = new boolean[audioChecks.size()];
-        for (int i = 0; i < audio.length; i++) audio[i] = audioChecks.get(i).isChecked();
         o.putParcelable("uri", uri);
         o.putLongArray("segments", flat);
         o.putLongArray("position", new long[]{selStartUs, selEndUs, curUs});
-        o.putBooleanArray("audio", audio);
+        o.putBooleanArray("audio", audioState());
         o.putInt("editing", editing);
     }
 
@@ -157,6 +260,12 @@ public class MainActivity extends Activity implements View.OnClickListener {
         Bundle b = restore;
         restore = null;
         if (b == null) return;
+        long size = b.getLong("size", 0);
+        if (size > 0 && size != info.sizeBytes) {
+            toast("影片內容已變更，無法還原草稿");
+            Drafts.remove(this, uri);
+            return;
+        }
         long[] flat = b.getLongArray("segments"), pos = b.getLongArray("position");
         boolean[] audio = b.getBooleanArray("audio");
         if (flat != null) {
@@ -772,6 +881,9 @@ public class MainActivity extends Activity implements View.OnClickListener {
             cb.setTextSize(13);
             cb.setChecked(can);
             cb.setTag(vi.audioTracks.get(i));
+            cb.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { saveDraft(); }
+            });
             audioChecks.add(cb);
             audioBox.addView(cb);
         }
@@ -864,6 +976,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
             else java.util.Collections.swap(segments, idx, op == OP_UP ? idx - 1 : idx + 1);
         }
         refreshSegments();
+        saveDraft();
     }
 
     // ---------------------------------------------------------------- actions
@@ -875,15 +988,17 @@ public class MainActivity extends Activity implements View.OnClickListener {
         }
     }
 
-    /** 使用者選了影片；已有片段時先確認，避免誤選就把剪好的片段清空。 */
+    /** 使用者選了影片。目前的片段已存成草稿；只有草稿之後可能打不開時才需要確認。 */
     private void requestLoad(final Uri u) {
         if (u.equals(uri) && info != null) return; // 選了同一支，保留目前的編輯
         long[] waiting = restore == null ? null : restore.getLongArray("segments");
         int n = Math.max(segments.size(), waiting == null ? 0 : waiting.length / 2);
-        if (n == 0) { load(u); return; }
-        new android.app.AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle("要換影片嗎？")
-                .setMessage("目前的 " + n + " 個片段會清空。")
+        if (n == 0 || uri == null || "media".equals(uri.getAuthority())) {
+            if (n > 0 && !u.equals(uri)) toast("原影片的 " + n + " 個片段已存成草稿");
+            load(u);
+            return;
+        }
+        alert("要換影片嗎？", "目前的影片來自其他 app 的分享，換掉後可能無法再接續這 " + n + " 個片段。")
                 .setPositiveButton("換影片", new android.content.DialogInterface.OnClickListener() {
                     @Override public void onClick(android.content.DialogInterface d, int which) { load(u); }
                 })
@@ -939,7 +1054,8 @@ public class MainActivity extends Activity implements View.OnClickListener {
                                         : "這支影片的編碼無法無損寫入 MP4／WebM，不能匯出。");
                             }
                             if (!vi.videoSupported) toast("這支影片的編碼無法無損匯出");
-                            applyRestore();
+                            if (restore != null) applyRestore();
+                            else offerDraftFor(u, seq);
                         }
                     });
                 } catch (final Exception e) {
@@ -1129,6 +1245,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
         selStartUs = info.snapBack(frameEndUs());
         if (selEndUs <= selStartUs) selEndUs = info.durationUs;
         updateSel();
+        if (!segments.isEmpty()) saveDraft();
     }
 
     private void setEnd() {
@@ -1139,6 +1256,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
         if (posUs() <= selStartUs) { toast("終點必須在起點之後"); return; }
         selEndUs = end;
         updateSel();
+        if (!segments.isEmpty()) saveDraft();
     }
 
     private void addSegment() {
@@ -1157,6 +1275,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
         editing = -1;
         if (overlap >= 0) toast("與片段 " + (overlap + 1) + " 重疊，重疊處會重複出現");
         refreshSegments();
+        saveDraft();
     }
 
     private void updateSel() {
@@ -1272,6 +1391,7 @@ public class MainActivity extends Activity implements View.OnClickListener {
         job.segments = new ArrayList<>(segments);
         job.audio = new java.util.HashSet<>();
         for (CheckBox cb : audioChecks) if (cb.isChecked()) job.audio.add((Integer) cb.getTag());
+        job.draft = Drafts.raw(this, uri);
         AppLog.i("EXPORT", "按下匯出 片段數=" + job.segments.size() + " 音軌=" + job.audio);
         if (!ExportService.start(this, job)) { toast("已有匯出正在進行"); return; }
         setExportEnabled(false);

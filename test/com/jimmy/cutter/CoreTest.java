@@ -179,6 +179,36 @@ public final class CoreTest {
         check(AppLog.newestFirst("", 10).isEmpty(), "日誌：空白");
     }
 
+    private static void draft() {
+        Draft d = new Draft();
+        d.uri = "content://media/external/video/media/12";
+        d.name = "a-b, 測試\n1.mp4";
+        d.sizeBytes = 5_000_000_000L;
+        d.savedAt = 1_800_000_000_000L;
+        d.offer = false;
+        d.selStart = 1;
+        d.selEnd = 2;
+        d.position = 3;
+        d.editing = 1;
+        d.segments.add(new long[]{0, 1_000_000});
+        d.segments.add(new long[]{7_200_000_000L, 7_300_000_000L});
+        d.audio = new boolean[]{true, false};
+        Draft r = Draft.decode(d.encode());
+        check(r != null && r.uri.equals(d.uri) && r.name.equals("a-b, 測試 1.mp4") && r.sizeBytes == d.sizeBytes
+                && r.savedAt == d.savedAt && !r.offer && r.selStart == 1 && r.selEnd == 2 && r.position == 3
+                && r.editing == 1 && Arrays.deepEquals(r.segments.toArray(), d.segments.toArray())
+                && Arrays.equals(r.audio, d.audio), "草稿：存取後內容相同");
+        d.audio = new boolean[0];
+        d.name = null;
+        r = Draft.decode(d.encode());
+        check(r != null && r.audio.length == 0 && r.name.isEmpty(), "草稿：沒有音軌或檔名");
+        check(Draft.decode(null) == null && Draft.decode("") == null && Draft.decode("2\nx") == null
+                && Draft.decode(d.encode().replace("0-1000000", "0-x")) == null
+                && Draft.decode(d.encode().replace("0-1000000", "5-5")) == null, "草稿：內容損壞時忽略");
+        d.segments.clear();
+        check(Draft.decode(d.encode()) == null, "草稿：沒有片段時忽略");
+    }
+
     public static void main(String[] args) throws Exception {
         scan("30fps", video(90000, 3000, 3000, 30, NO_B), false, true);
         scan("60fps timescale 600", video(600, 10, 6000, 60, NO_B), false, true);
@@ -207,6 +237,7 @@ public final class CoreTest {
                 new long[]{0, 2_004_166}, new long[]{3_000_000, 4_504_166}, new long[]{10_000_000, 11_999_999});
         timeWindow();
         log();
+        draft();
         System.out.println(failed == 0 ? "全部通過" : failed + " 項失敗");
         if (failed > 0) System.exit(1);
     }
